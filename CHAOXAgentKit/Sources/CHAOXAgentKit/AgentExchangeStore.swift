@@ -17,6 +17,7 @@ public actor AgentExchangeStore {
     var remoteTokenAccount: String { "\(self.keyPrefix).remoteToken" }
     var remoteMCPTokenAccount: String { "\(self.keyPrefix).remoteMCPToken" }
     var tokenModeKey: String { "\(self.keyPrefix).tokenMode" }
+    var attentionAcknowledgedAtKey: String { "\(self.keyPrefix).attentionAcknowledgedAt" }
 
     private var legacyFolderBookmarkKey: String { "\(self.keyPrefix).folderBookmark" }
     private var legacyFolderNameKey: String { "\(self.keyPrefix).folderName" }
@@ -304,6 +305,7 @@ public actor AgentExchangeStore {
         store.removeObject(forKey: self.recentReceiptsKey)
         store.removeObject(forKey: self.policyKey)
         store.removeObject(forKey: self.tokenModeKey)
+        store.removeObject(forKey: self.attentionAcknowledgedAtKey)
         self.removeLegacyFolderDefaults(from: store)
         store.set(AgentPermissionTier.disabled.rawValue, forKey: self.permissionKey)
     }
@@ -319,6 +321,18 @@ public actor AgentExchangeStore {
             )
         }
         self.clearRemoteConfiguration()
+    }
+
+    public func acknowledgeAttentionReceipts(through date: Date? = nil) {
+        let store = self.defaults()
+        let cutoff: Date = if let date {
+            date
+        } else {
+            [Date(), self.cachedReceipts(from: store).map(\.processedAt).max()]
+                .compactMap(\.self)
+                .max() ?? Date()
+        }
+        store.set(cutoff, forKey: self.attentionAcknowledgedAtKey)
     }
 
     public func loadStatus(receiptLimit: Int = 50) async -> AgentExchangeStatus {
@@ -339,7 +353,10 @@ public actor AgentExchangeStore {
             lastError: store.string(forKey: self.lastErrorKey),
             remoteEndpointURL: self.savedRemoteURLString(),
             tokenMode: isConfigured ? self.cachedTokenMode(from: store) : .legacy,
-            hasSavedMCPToken: isConfigured && self.hasSavedMCPToken()
+            hasSavedMCPToken: isConfigured && self.hasSavedMCPToken(),
+            attentionAcknowledgedAt: isConfigured
+                ? store.object(forKey: self.attentionAcknowledgedAtKey) as? Date
+                : nil
         )
     }
 
@@ -588,6 +605,7 @@ public actor AgentExchangeStore {
                 recentReceipts: decoded.recentReceipts,
                 to: store
             )
+            let acknowledgedAt = store.object(forKey: self.attentionAcknowledgedAtKey) as? Date
             return AgentExchangeStatus(
                 isConfigured: true,
                 permission: permission,
@@ -598,10 +616,12 @@ public actor AgentExchangeStore {
                 lastError: nil,
                 remoteEndpointURL: baseURL.absoluteString,
                 tokenMode: resolvedTokenMode,
-                hasSavedMCPToken: self.hasSavedMCPToken()
+                hasSavedMCPToken: self.hasSavedMCPToken(),
+                attentionAcknowledgedAt: acknowledgedAt
             )
         } catch {
             let resolvedError = Self.isCancellationError(error) ? cachedError : error.localizedDescription
+            let acknowledgedAt = store.object(forKey: self.attentionAcknowledgedAtKey) as? Date
             return AgentExchangeStatus(
                 isConfigured: true,
                 permission: permission,
@@ -612,7 +632,8 @@ public actor AgentExchangeStore {
                 lastError: resolvedError,
                 remoteEndpointURL: baseURL.absoluteString,
                 tokenMode: self.cachedTokenMode(from: store),
-                hasSavedMCPToken: self.hasSavedMCPToken()
+                hasSavedMCPToken: self.hasSavedMCPToken(),
+                attentionAcknowledgedAt: acknowledgedAt
             )
         }
     }

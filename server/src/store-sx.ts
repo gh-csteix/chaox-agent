@@ -18,6 +18,8 @@ import { BxStoreContext } from "./store-bx.js";
 import {
   InboxEnvelope,
   SxCatalog,
+  SxCredentialCategory,
+  SxCredentialLinkRecord,
   SxCredentialRecord,
   SxExpenseRecord,
   SxIncomeRecord,
@@ -54,6 +56,161 @@ const VALID_CYCLES = new Set(["daily", "weekly", "monthly", "quarterly", "yearly
 const VALID_PRICE_TYPES = new Set(["fixed", "floating"]);
 const VALID_PROJECT_TYPES = new Set(["nonRenewal", "autoRenew", "pausedRenew", "expired"]);
 const VALID_CASH_FLOW_PRESETS = new Set(["expenseOnly", "incomeOnly", "both"]);
+const VALID_CREDENTIAL_CATEGORIES: readonly SxCredentialCategory[] = [
+  "login",
+  "apiKey",
+  "license",
+  "server",
+  "card",
+  "other"
+];
+
+function normalizeCredentialCategory(raw?: string): SxCredentialCategory | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      `'category' cannot be empty. Allowed values: ${VALID_CREDENTIAL_CATEGORIES.join(", ")}.`
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  const matched = VALID_CREDENTIAL_CATEGORIES.find((c) => c.toLowerCase() === lower);
+  if (!matched) {
+    throw new Error(
+      `Invalid credential category '${raw}'. Allowed values: ${VALID_CREDENTIAL_CATEGORIES.join(", ")}.`
+    );
+  }
+  return matched;
+}
+
+function normalizeAdditionalWebsites(raw?: string[]): string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error("'additionalWebsites' must be an array of URL/domain strings.");
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const trimmed = String(entry ?? "").trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function calendarDayDiffFromToday(iso: string | null | undefined, timeZone?: string): number | null {
+  if (!iso) return null;
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const parseDayMs = (key: string): number | null => {
+    const [y, m, d] = key.split("-").map(Number);
+    if (!y || !m || !d) return null;
+    return Date.UTC(y, m - 1, d);
+  };
+  const todayMs = parseDayMs(localDateKey(new Date().toISOString(), timeZone));
+  const targetMs = parseDayMs(localDateKey(parsed.toISOString(), timeZone));
+  if (todayMs === null || targetMs === null) return null;
+  return Math.round((targetMs - todayMs) / 86_400_000);
+}
+
+function isCredentialExpiringSoon(cred: SxCredentialRecord, timeZone?: string): boolean {
+  for (const link of cred.links ?? []) {
+    if (typeof link.isExpiringSoon === "boolean") {
+      if (link.isExpiringSoon) return true;
+      continue;
+    }
+    const candidate = link.isAutoRenew
+      ? (link.effectiveNextRenewalDate ?? link.nextRenewalDate)
+      : link.endDate;
+    const diff = calendarDayDiffFromToday(candidate, timeZone);
+    if (diff !== null && diff >= 0 && diff <= 7) return true;
+  }
+  const standaloneDiff = calendarDayDiffFromToday(cred.expiresAt, timeZone);
+  return standaloneDiff !== null && standaloneDiff >= 0 && standaloneDiff <= 7;
+}
+
+function applyLinkDateRulesOverlay(
+  link: SxCredentialLinkRecord,
+  payload: Record<string, unknown>
+): void {
+  const wasAutoRenew = Boolean(link.isAutoRenew);
+  const preservedUpcoming = link.effectiveNextRenewalDate ?? link.nextRenewalDate ?? null;
+  if (typeof payload.startDate === "string") link.startDate = payload.startDate;
+  if (typeof payload.hasStartDate === "boolean") link.hasStartDate = payload.hasStartDate;
+
+  const hasEndDate = typeof payload.endDate === "string";
+  const clearEndDate = payload.clearEndDate === true;
+  const explicitAutoRenew = typeof payload.isAutoRenew === "boolean" ? payload.isAutoRenew : undefined;
+
+  if (!clearEndDate && hasEndDate && explicitAutoRenew !== true) {
+    link.endDate = payload.endDate as string;
+    link.isAutoRenew = false;
+    link.nextRenewalDate = null;
+    link.effectiveNextRenewalDate = null;
+  } else if (explicitAutoRenew === true && !hasEndDate) {
+    link.isAutoRenew = true;
+    link.endDate = null;
+    if (payload.clearNextRenewalDate === true) {
+      link.nextRenewalDate = null;
+      link.effectiveNextRenewalDate = null;
+    } else if (typeof payload.nextRenewalDate === "string") {
+      link.nextRenewalDate = payload.nextRenewalDate;
+      link.effectiveNextRenewalDate = payload.nextRenewalDate;
+    }
+  } else if (wasAutoRenew && explicitAutoRenew === false && !hasEndDate && !clearEndDate) {
+    link.isAutoRenew = false;
+    if (preservedUpcoming) link.endDate = preservedUpcoming;
+    link.nextRenewalDate = null;
+    link.effectiveNextRenewalDate = null;
+  } else {
+    if (clearEndDate) link.endDate = null;
+    else if (hasEndDate) link.endDate = payload.endDate as string;
+    if (explicitAutoRenew !== undefined) link.isAutoRenew = explicitAutoRenew;
+    if (payload.clearNextRenewalDate === true) {
+      link.nextRenewalDate = null;
+      link.effectiveNextRenewalDate = null;
+    } else if (typeof payload.nextRenewalDate === "string") {
+      link.nextRenewalDate = payload.nextRenewalDate;
+      link.effectiveNextRenewalDate = payload.nextRenewalDate;
+    } else if (wasAutoRenew && explicitAutoRenew === false) {
+      link.nextRenewalDate = null;
+      link.effectiveNextRenewalDate = null;
+    }
+  }
+
+  if (typeof payload.renewalHour === "number") link.renewalHour = payload.renewalHour;
+  if (typeof payload.renewalWeekdays === "number") link.renewalWeekdays = payload.renewalWeekdays;
+  if (payload.hasStartDate === undefined && (typeof payload.startDate === "string" || link.isAutoRenew)) {
+    link.hasStartDate = true;
+  }
+}
+
+function sanitizeCredentialRecord(cred: SxCredentialRecord): SxCredentialRecord {
+  const copy: SxCredentialRecord = {
+    id: cred.id,
+    username: cred.username ?? "",
+    type: cred.type ?? "",
+    website: cred.website ?? "",
+    issuer: cred.issuer ?? "",
+    category: cred.category ?? "login",
+    email: cred.email ?? "",
+    phone: cred.phone ?? "",
+    additionalWebsites: Array.isArray(cred.additionalWebsites) ? [...cred.additionalWebsites] : [],
+    isPinned: Boolean(cred.isPinned),
+    expiresAt: cred.expiresAt ?? null,
+    updatedAt: cred.updatedAt ?? null,
+    ...(cred.hasPassword !== undefined ? { hasPassword: Boolean(cred.hasPassword) } : {}),
+    ...(cred.hasTotp !== undefined ? { hasTotp: Boolean(cred.hasTotp) } : {}),
+    ...(cred.hasCustomFields !== undefined ? { hasCustomFields: Boolean(cred.hasCustomFields) } : {}),
+    ...(cred.createdAt !== undefined ? { createdAt: cred.createdAt } : {}),
+    linkCount: cred.linkCount ?? cred.links?.length ?? 0,
+    links: (cred.links ?? []).map((link) => ({ ...link })),
+    ...(cred.pendingStatus !== undefined ? { pendingStatus: cred.pendingStatus } : {}),
+    ...(cred.pendingRequestId !== undefined ? { pendingRequestId: cred.pendingRequestId } : {})
+  };
+  return copy;
+}
 
 type SloganLanguage = "zh" | "en";
 type SloganRuleType = "default" | "time_of_day" | "solar_term" | "date_specific" | "holiday";
@@ -329,12 +486,21 @@ function normalizeCurrencyCode(raw: string | undefined, catalog: SxCatalog | nul
   return trimmed;
 }
 
-function validateId(raw: unknown, fieldName: string): number {
-  const num = Number(raw);
-  if (!Number.isInteger(num) || num <= 0) {
-    throw new Error(`'${fieldName}' must be a positive integer.`);
+function validateId(
+  raw: unknown,
+  fieldName: string,
+  options: { hint?: string } = {}
+): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw)) {
+    throw new Error(`'${fieldName}' must be a positive integer (>= 1).`);
   }
-  return num;
+  if (raw <= 0) {
+    const guidance = options.hint
+      ? ` ${options.hint}`
+      : " Negative or zero IDs (such as -1) represent unsynced queued records and cannot be targeted by 'id'; pass 'pendingRequestId' where supported or wait for device sync.";
+    throw new Error(`Invalid '${fieldName}' (${raw}): must be a positive synced integer >= 1.${guidance}`);
+  }
+  return raw;
 }
 
 function normalizeTagsArray(raw: unknown): string[] | undefined {
@@ -469,26 +635,167 @@ function computeCashFlowAggregates(
   };
 }
 
+export const SX_PROJECT_NAME_DEPENDENCY_OPS = new Set([
+  "create_credential",
+  "record_expense",
+  "record_income",
+  "update_expense",
+  "update_income"
+]);
+
+export function findPendingProjectNameDependents(
+  pending: InboxEnvelope[],
+  projectName: string,
+  excludeRequestId?: string
+): InboxEnvelope[] {
+  const key = projectName.trim().toLowerCase();
+  if (!key) return [];
+  return pending.filter(
+    (env) =>
+      env.requestId !== excludeRequestId &&
+      SX_PROJECT_NAME_DEPENDENCY_OPS.has(env.op) &&
+      typeof env.payload.projectName === "string" &&
+      env.payload.projectName.trim().toLowerCase() === key
+  );
+}
+
+interface SxPendingBlocker {
+  requestId: string;
+  op: string;
+}
+
+interface OverlaidProjectsResult {
+  datasetUploaded: boolean;
+  items: SxProjectRecord[];
+  pending: InboxEnvelope[];
+  blockingPendingByProject: Map<SxProjectRecord, SxPendingBlocker[]>;
+  fallbackBlockersByProjectId: Map<number, SxPendingBlocker[]>;
+}
+
 export class SxOperations {
   constructor(private readonly ctx: BxStoreContext) {}
 
   // MARK: - Reads
 
-  async listProjects(options: {
-    query?: string;
-    projectType?: string;
-    cashFlow?: string;
-    currency?: string;
-    limit?: number;
-    offset?: number;
-  } = {}): Promise<Record<string, unknown>> {
-    await this.ctx.assertDomainReadAllowed("sx", "projects");
+  private async buildOverlaidProjects(): Promise<OverlaidProjectsResult> {
     const [dataset, pending] = await Promise.all([
       this.ctx.readDataset<SxProjectRecord>("sx", "projects"),
       this.ctx.listPendingEnvelopes("sx")
     ]);
-    const items: SxProjectRecord[] = dataset ? dataset.map((p) => ({ ...p })) : [];
-    const byId = new Map(items.map((p) => [p.id, p]));
+
+    const needsCredentialsDataset = pending.some(
+      (env) =>
+        env.op === "link_credential" ||
+        env.op === "unlink_credential" ||
+        env.op === "delete_credential"
+    );
+    const needsExpensesDataset = pending.some(
+      (env) => env.op === "delete_expense" || env.op === "update_expense"
+    );
+    const needsIncomesDataset = pending.some(
+      (env) => env.op === "delete_income" || env.op === "update_income"
+    );
+
+    const [credentialsDataset, expensesDataset, incomesDataset] = await Promise.all([
+      needsCredentialsDataset
+        ? this.ctx.readDataset<SxCredentialRecord>("sx", "credentials")
+        : Promise.resolve(null),
+      needsExpensesDataset
+        ? this.ctx.readDataset<SxExpenseRecord>("sx", "expenses")
+        : Promise.resolve(null),
+      needsIncomesDataset
+        ? this.ctx.readDataset<SxIncomeRecord>("sx", "incomes")
+        : Promise.resolve(null)
+    ]);
+
+    const items: SxProjectRecord[] = dataset
+      ? dataset.map((p) => ({
+          ...p,
+          expenseCount: Math.max(0, Number(p.expenseCount ?? 0)),
+          incomeCount: Math.max(0, Number(p.incomeCount ?? 0)),
+          credentialLinkCount: Math.max(0, Number(p.credentialLinkCount ?? 0))
+        }))
+      : [];
+    const byId = new Map<number, SxProjectRecord>();
+    for (const project of items) {
+      if (Number.isInteger(project.id) && project.id > 0) {
+        byId.set(project.id, project);
+      }
+    }
+
+    const findProjectByName = (rawName: unknown): SxProjectRecord | undefined => {
+      if (typeof rawName !== "string") return undefined;
+      const key = rawName.trim().toLowerCase();
+      if (!key) return undefined;
+      return (
+        items.find(
+          (p) => p.pendingStatus !== "queued_delete" && p.name.trim().toLowerCase() === key
+        ) ?? items.find((p) => p.name.trim().toLowerCase() === key)
+      );
+    };
+
+    // Track (credentialId -> Set<projectId>) pairs so duplicate link_credential is idempotent
+    // and unlink_credential / delete_credential decrement only genuinely active pairs.
+    const linkedPairsByCred = new Map<number, Set<number>>();
+    const explicitlyUnlinkedWhenNoCredDataset = new Set<string>();
+    const hasCredDataset = credentialsDataset !== null;
+    for (const cred of credentialsDataset ?? []) {
+      if (!Number.isInteger(cred.id) || cred.id <= 0) continue;
+      const projectIds = new Set<number>();
+      for (const link of cred.links ?? []) {
+        const pid = Number(link.projectId);
+        if (Number.isInteger(pid) && pid > 0) projectIds.add(pid);
+      }
+      linkedPairsByCred.set(cred.id, projectIds);
+    }
+
+    // Track synced expense / income ownership so deletes and project moves stay accurate in FIFO order.
+    const expenseOwnerById = new Map<number, SxProjectRecord | null>();
+    for (const exp of expensesDataset ?? []) {
+      if (!Number.isInteger(exp.id) || exp.id <= 0) continue;
+      const owner =
+        (Number.isInteger(exp.projectId) && exp.projectId > 0 ? byId.get(exp.projectId) : undefined) ??
+        findProjectByName(exp.projectName) ??
+        null;
+      expenseOwnerById.set(exp.id, owner);
+    }
+
+    const incomeOwnerById = new Map<number, SxProjectRecord | null>();
+    for (const inc of incomesDataset ?? []) {
+      if (!Number.isInteger(inc.id) || inc.id <= 0) continue;
+      const owner =
+        (Number.isInteger(inc.projectId) && inc.projectId > 0 ? byId.get(inc.projectId) : undefined) ??
+        findProjectByName(inc.projectName) ??
+        null;
+      incomeOwnerById.set(inc.id, owner);
+    }
+
+    const directBlockersByProject = new Map<SxProjectRecord, SxPendingBlocker[]>();
+    const pushDirectBlocker = (project: SxProjectRecord, env: InboxEnvelope) => {
+      const list = directBlockersByProject.get(project) ?? [];
+      list.push({ requestId: env.requestId, op: env.op });
+      directBlockersByProject.set(project, list);
+    };
+
+    const fallbackBlockersByProjectId = new Map<number, SxPendingBlocker[]>();
+    const pushFallbackBlocker = (projectId: number, env: InboxEnvelope) => {
+      const list = fallbackBlockersByProjectId.get(projectId) ?? [];
+      list.push({ requestId: env.requestId, op: env.op });
+      fallbackBlockersByProjectId.set(projectId, list);
+    };
+
+    const activePendingLinks = new Map<
+      string,
+      { projectId: number; blockers: SxPendingBlocker[] }
+    >();
+    const activeExpenseMoves = new Map<
+      number,
+      { project: SxProjectRecord; blocker: SxPendingBlocker }
+    >();
+    const activeIncomeMoves = new Map<
+      number,
+      { project: SxProjectRecord; blocker: SxPendingBlocker }
+    >();
 
     for (const env of pending) {
       if (env.op === "create_project") {
@@ -506,13 +813,17 @@ export class SxOperations {
           supportsIncome: cashFlow === "incomeOnly" || cashFlow === "both",
           startDate: String(env.payload.startDate ?? env.createdAt),
           endDate: typeof env.payload.endDate === "string" ? env.payload.endDate : null,
-          isAutoRenew: typeof env.payload.isAutoRenew === "boolean" ? env.payload.isAutoRenew : env.payload.projectType === "autoRenew",
+          isAutoRenew:
+            typeof env.payload.isAutoRenew === "boolean"
+              ? env.payload.isAutoRenew
+              : env.payload.projectType === "autoRenew",
           notes: String(env.payload.notes ?? ""),
           expenseCount: 0,
           incomeCount: 0,
           credentialLinkCount: 0,
           deletable: true,
-          pendingStatus: "queued_create"
+          pendingStatus: "queued_create",
+          pendingRequestId: env.requestId
         });
       } else if (env.op === "update_project") {
         const target = byId.get(Number(env.payload.id));
@@ -535,12 +846,237 @@ export class SxOperations {
           }
           if (typeof env.payload.notes === "string") target.notes = env.payload.notes;
           target.pendingStatus = "queued_update";
+          target.pendingRequestId = env.requestId;
         }
       } else if (env.op === "delete_project") {
         const target = byId.get(Number(env.payload.id));
-        if (target) target.pendingStatus = "queued_delete";
+        if (target) {
+          target.pendingStatus = "queued_delete";
+          target.pendingRequestId = env.requestId;
+        }
+      } else if (env.op === "create_credential") {
+        const rawProjId = env.payload.projectId;
+        const projId =
+          typeof rawProjId === "number" && Number.isInteger(rawProjId) && rawProjId > 0
+            ? rawProjId
+            : null;
+        const target =
+          projId !== null ? byId.get(projId) : findProjectByName(env.payload.projectName);
+        if (target) {
+          target.credentialLinkCount += 1;
+          pushDirectBlocker(target, env);
+        } else if (projId !== null) {
+          pushFallbackBlocker(projId, env);
+        }
+      } else if (env.op === "link_credential") {
+        const credId = Number(env.payload.credentialId);
+        const projId = Number(env.payload.projectId);
+        if (Number.isInteger(credId) && credId > 0 && Number.isInteger(projId) && projId > 0) {
+          const pairKey = `${credId}:${projId}`;
+          const credLinks = linkedPairsByCred.get(credId) ?? new Set<number>();
+          const isNewPair = !credLinks.has(projId);
+          if (isNewPair) {
+            credLinks.add(projId);
+            linkedPairsByCred.set(credId, credLinks);
+            explicitlyUnlinkedWhenNoCredDataset.delete(pairKey);
+            const target = byId.get(projId);
+            if (target) target.credentialLinkCount += 1;
+          }
+          const existingEntry = activePendingLinks.get(pairKey);
+          if (existingEntry) {
+            existingEntry.blockers.push({ requestId: env.requestId, op: env.op });
+          } else {
+            activePendingLinks.set(pairKey, {
+              projectId: projId,
+              blockers: [{ requestId: env.requestId, op: env.op }]
+            });
+          }
+        }
+      } else if (env.op === "unlink_credential") {
+        const credId = Number(env.payload.credentialId);
+        const projId = Number(env.payload.projectId);
+        if (Number.isInteger(credId) && credId > 0 && Number.isInteger(projId) && projId > 0) {
+          const pairKey = `${credId}:${projId}`;
+          const credLinks = linkedPairsByCred.get(credId);
+          const removedFromTracker = credLinks?.delete(projId) ?? false;
+          activePendingLinks.delete(pairKey);
+          const target = byId.get(projId);
+          if (removedFromTracker) {
+            if (!hasCredDataset) explicitlyUnlinkedWhenNoCredDataset.add(pairKey);
+            if (target) target.credentialLinkCount = Math.max(0, target.credentialLinkCount - 1);
+          } else if (!hasCredDataset && !explicitlyUnlinkedWhenNoCredDataset.has(pairKey)) {
+            explicitlyUnlinkedWhenNoCredDataset.add(pairKey);
+            if (target) target.credentialLinkCount = Math.max(0, target.credentialLinkCount - 1);
+          }
+        }
+      } else if (env.op === "delete_credential") {
+        const credId = Number(env.payload.id);
+        if (Number.isInteger(credId) && credId > 0) {
+          const credLinks = linkedPairsByCred.get(credId);
+          if (credLinks) {
+            for (const projId of credLinks) {
+              const target = byId.get(projId);
+              if (target) target.credentialLinkCount = Math.max(0, target.credentialLinkCount - 1);
+              activePendingLinks.delete(`${credId}:${projId}`);
+            }
+            linkedPairsByCred.delete(credId);
+          }
+        }
+      } else if (env.op === "record_expense") {
+        const target = findProjectByName(env.payload.projectName);
+        if (target) {
+          target.expenseCount += 1;
+          pushDirectBlocker(target, env);
+        }
+      } else if (env.op === "delete_expense") {
+        const expId = Number(env.payload.id);
+        if (Number.isInteger(expId) && expId > 0) {
+          const owner = expenseOwnerById.get(expId);
+          if (owner) {
+            owner.expenseCount = Math.max(0, owner.expenseCount - 1);
+            expenseOwnerById.set(expId, null);
+          }
+          activeExpenseMoves.delete(expId);
+        }
+      } else if (env.op === "update_expense") {
+        const expId = Number(env.payload.id);
+        if (
+          Number.isInteger(expId) &&
+          expId > 0 &&
+          typeof env.payload.projectName === "string" &&
+          env.payload.projectName.trim()
+        ) {
+          const newOwner = findProjectByName(env.payload.projectName);
+          const hasKnownOwner = expenseOwnerById.has(expId);
+          const oldOwner = expenseOwnerById.get(expId);
+          if (hasKnownOwner) {
+            if (oldOwner && newOwner && oldOwner !== newOwner) {
+              oldOwner.expenseCount = Math.max(0, oldOwner.expenseCount - 1);
+              newOwner.expenseCount += 1;
+              expenseOwnerById.set(expId, newOwner);
+              activeExpenseMoves.set(expId, {
+                project: newOwner,
+                blocker: { requestId: env.requestId, op: env.op }
+              });
+            }
+          } else if (newOwner && (newOwner.pendingStatus === "queued_create" || newOwner.expenseCount === 0)) {
+            newOwner.expenseCount += 1;
+            expenseOwnerById.set(expId, newOwner);
+            activeExpenseMoves.set(expId, {
+              project: newOwner,
+              blocker: { requestId: env.requestId, op: env.op }
+            });
+          }
+        }
+      } else if (env.op === "record_income") {
+        const target = findProjectByName(env.payload.projectName);
+        if (target) {
+          target.incomeCount += 1;
+          pushDirectBlocker(target, env);
+        }
+      } else if (env.op === "delete_income") {
+        const incId = Number(env.payload.id);
+        if (Number.isInteger(incId) && incId > 0) {
+          const owner = incomeOwnerById.get(incId);
+          if (owner) {
+            owner.incomeCount = Math.max(0, owner.incomeCount - 1);
+            incomeOwnerById.set(incId, null);
+          }
+          activeIncomeMoves.delete(incId);
+        }
+      } else if (env.op === "update_income") {
+        const incId = Number(env.payload.id);
+        if (
+          Number.isInteger(incId) &&
+          incId > 0 &&
+          typeof env.payload.projectName === "string" &&
+          env.payload.projectName.trim()
+        ) {
+          const newOwner = findProjectByName(env.payload.projectName);
+          const hasKnownOwner = incomeOwnerById.has(incId);
+          const oldOwner = incomeOwnerById.get(incId);
+          if (hasKnownOwner) {
+            if (oldOwner && newOwner && oldOwner !== newOwner) {
+              oldOwner.incomeCount = Math.max(0, oldOwner.incomeCount - 1);
+              newOwner.incomeCount += 1;
+              incomeOwnerById.set(incId, newOwner);
+              activeIncomeMoves.set(incId, {
+                project: newOwner,
+                blocker: { requestId: env.requestId, op: env.op }
+              });
+            }
+          } else if (newOwner && (newOwner.pendingStatus === "queued_create" || newOwner.incomeCount === 0)) {
+            newOwner.incomeCount += 1;
+            incomeOwnerById.set(incId, newOwner);
+            activeIncomeMoves.set(incId, {
+              project: newOwner,
+              blocker: { requestId: env.requestId, op: env.op }
+            });
+          }
+        }
       }
     }
+
+    const blockingPendingByProject = new Map<SxProjectRecord, SxPendingBlocker[]>();
+    const addBlocker = (project: SxProjectRecord, blocker: SxPendingBlocker) => {
+      const list = blockingPendingByProject.get(project) ?? [];
+      if (!list.some((b) => b.requestId === blocker.requestId)) {
+        list.push(blocker);
+      }
+      blockingPendingByProject.set(project, list);
+    };
+
+    for (const [project, blockers] of directBlockersByProject.entries()) {
+      for (const blocker of blockers) addBlocker(project, blocker);
+    }
+    for (const entry of activePendingLinks.values()) {
+      const target = byId.get(entry.projectId);
+      if (target) {
+        for (const blocker of entry.blockers) addBlocker(target, blocker);
+      } else {
+        const list = fallbackBlockersByProjectId.get(entry.projectId) ?? [];
+        for (const blocker of entry.blockers) {
+          if (!list.some((b) => b.requestId === blocker.requestId)) list.push(blocker);
+        }
+        fallbackBlockersByProjectId.set(entry.projectId, list);
+      }
+    }
+    for (const entry of activeExpenseMoves.values()) {
+      addBlocker(entry.project, entry.blocker);
+    }
+    for (const entry of activeIncomeMoves.values()) {
+      addBlocker(entry.project, entry.blocker);
+    }
+
+    for (const project of items) {
+      project.expenseCount = Math.max(0, Number(project.expenseCount ?? 0));
+      project.incomeCount = Math.max(0, Number(project.incomeCount ?? 0));
+      project.credentialLinkCount = Math.max(0, Number(project.credentialLinkCount ?? 0));
+      project.deletable =
+        project.expenseCount === 0 &&
+        project.incomeCount === 0 &&
+        project.credentialLinkCount === 0;
+    }
+
+    return {
+      datasetUploaded: dataset !== null,
+      items,
+      pending,
+      blockingPendingByProject,
+      fallbackBlockersByProjectId
+    };
+  }
+
+  async listProjects(options: {
+    query?: string;
+    projectType?: string;
+    cashFlow?: string;
+    currency?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<Record<string, unknown>> {
+    await this.ctx.assertDomainReadAllowed("sx", "projects");
+    const { datasetUploaded, items } = await this.buildOverlaidProjects();
 
     let filtered = items;
     if (options.projectType?.trim()) {
@@ -562,7 +1098,7 @@ export class SxOperations {
 
     const { limit, offset } = normalizePagination(options);
     return {
-      datasetUploaded: dataset !== null,
+      datasetUploaded,
       ...paginate(filtered, limit, offset)
     };
   }
@@ -686,7 +1222,8 @@ export class SxOperations {
             currency: parent.currency,
             notes: String(env.payload.note ?? env.payload.notes ?? ""),
             refundedAt: String(env.payload.date ?? env.createdAt),
-            pendingStatus: "queued_create"
+            pendingStatus: "queued_create",
+            pendingRequestId: env.requestId
           });
           recomputeExpenseRefunds(parent);
         }
@@ -700,6 +1237,7 @@ export class SxOperations {
           else if (typeof env.payload.notes === "string") refund.notes = env.payload.notes;
           if (typeof env.payload.date === "string") refund.refundedAt = env.payload.date;
           refund.pendingStatus = "queued_update";
+          refund.pendingRequestId = env.requestId;
           recomputeExpenseRefunds(parent);
         }
       } else if (env.op === "delete_refund") {
@@ -708,6 +1246,7 @@ export class SxOperations {
         const refund = parent?.refunds?.find((r) => r.id === refundId);
         if (parent && refund) {
           refund.pendingStatus = "queued_delete";
+          refund.pendingRequestId = env.requestId;
           recomputeExpenseRefunds(parent);
         }
       }
@@ -873,7 +1412,8 @@ export class SxOperations {
             currency: parent.currency,
             notes: String(env.payload.note ?? env.payload.notes ?? ""),
             reversedAt: String(env.payload.date ?? env.createdAt),
-            pendingStatus: "queued_create"
+            pendingStatus: "queued_create",
+            pendingRequestId: env.requestId
           });
           recomputeIncomeReversals(parent);
         }
@@ -887,6 +1427,7 @@ export class SxOperations {
           else if (typeof env.payload.notes === "string") rev.notes = env.payload.notes;
           if (typeof env.payload.date === "string") rev.reversedAt = env.payload.date;
           rev.pendingStatus = "queued_update";
+          rev.pendingRequestId = env.requestId;
           recomputeIncomeReversals(parent);
         }
       } else if (env.op === "delete_income_reversal") {
@@ -895,6 +1436,7 @@ export class SxOperations {
         const rev = parent?.reversals?.find((r) => r.id === revId);
         if (parent && rev) {
           rev.pendingStatus = "queued_delete";
+          rev.pendingRequestId = env.requestId;
           recomputeIncomeReversals(parent);
         }
       }
@@ -964,17 +1506,22 @@ export class SxOperations {
           name: String(env.payload.name ?? ""),
           expenseCount: 0,
           incomeCount: 0,
-          pendingStatus: "queued_create"
+          pendingStatus: "queued_create",
+          pendingRequestId: env.requestId
         });
       } else if (env.op === "rename_tag") {
         const target = byId.get(Number(env.payload.id));
         if (target && typeof env.payload.name === "string") {
           target.name = env.payload.name;
           target.pendingStatus = "queued_update";
+          target.pendingRequestId = env.requestId;
         }
       } else if (env.op === "delete_tag") {
         const target = byId.get(Number(env.payload.id));
-        if (target) target.pendingStatus = "queued_delete";
+        if (target) {
+          target.pendingStatus = "queued_delete";
+          target.pendingRequestId = env.requestId;
+        }
       }
     }
 
@@ -1055,7 +1602,8 @@ export class SxOperations {
           priority,
           isEnabled,
           pairId,
-          pendingStatus: "queued_create"
+          pendingStatus: "queued_create",
+          pendingRequestId: env.requestId
         };
         if (textEn && language === "zh") {
           const enRow: SxSloganRecord = {
@@ -1068,7 +1616,8 @@ export class SxOperations {
             priority,
             isEnabled,
             pairId,
-            pendingStatus: "queued_create"
+            pendingStatus: "queued_create",
+            pendingRequestId: env.requestId
           };
           items.unshift(primaryRow, enRow);
         } else {
@@ -1118,6 +1667,7 @@ export class SxOperations {
             if (nextIsEnabled !== undefined) row.isEnabled = nextIsEnabled;
             if (row === target || hasSharedUpdate) {
               row.pendingStatus = "queued_update";
+              row.pendingRequestId = env.requestId;
             }
           }
 
@@ -1126,6 +1676,7 @@ export class SxOperations {
             if (matching) {
               matching.text = copy;
               matching.pendingStatus = "queued_update";
+              matching.pendingRequestId = env.requestId;
               return;
             }
             const effectivePairId = target.pairId?.trim() || `pending-pair:${env.requestId}`;
@@ -1142,7 +1693,8 @@ export class SxOperations {
               priority: target.priority,
               isEnabled: target.isEnabled,
               pairId: effectivePairId,
-              pendingStatus: "queued_create"
+              pendingStatus: "queued_create",
+              pendingRequestId: env.requestId
             };
             items.push(counterpart);
             pairRows.push(counterpart);
@@ -1376,7 +1928,9 @@ export class SxOperations {
 
     if (input.credentialId !== undefined) {
       await this.ctx.assertActionDomainAllowed?.("sx", "credentials");
-      const credId = validateId(input.credentialId, "credentialId");
+      const credId = validateId(input.credentialId, "credentialId", {
+        hint: "Use a synced credential id (>= 1) from sx_list_credentials (wait for device sync if the credential is still queued with id -1), or omit 'credentialId' / pass 'skipCredential: true'."
+      });
       if (credentialsAllowed && policy.allowRead) {
         const { datasetAvailable, isPendingCreatedProject, candidates } =
           await this.loadProjectCredentialCandidates(normalizedProject, catalog, pending);
@@ -1558,7 +2112,9 @@ export class SxOperations {
     }
     if (input.credentialId !== undefined && input.credentialId !== null) {
       await this.ctx.assertActionDomainAllowed?.("sx", "credentials");
-      validateId(input.credentialId, "credentialId");
+      validateId(input.credentialId, "credentialId", {
+        hint: "Use a synced credential id (>= 1) from sx_list_credentials (wait for device sync if the credential is still queued with id -1), or omit 'credentialId' / pass 'skipCredential: true'."
+      });
     }
 
     const normalizedProject = String(payload.projectName);
@@ -1666,15 +2222,28 @@ export class SxOperations {
   }
 
   private async resolvePendingSxTarget(
-    domain: "expenses" | "incomes",
+    domain: "expenses" | "incomes" | "projects" | "credentials",
     mode: "update" | "delete",
     input: { id?: number; pendingRequestId?: string },
-    expectedCreateOp: "record_expense" | "record_income"
+    expectedCreateOp: "record_expense" | "record_income" | "create_project" | "create_credential"
   ): Promise<
-    | { kind: "committed"; id: number; resolvedFromSyncedReceipt?: boolean }
+    | { kind: "committed"; id: number; state: AppStateRow; resolvedFromSyncedReceipt?: boolean }
     | { kind: "pending"; requestId: string; envelope: InboxEnvelope }
   > {
+    const listTool =
+      domain === "expenses"
+        ? "sx_list_expenses"
+        : domain === "incomes"
+          ? "sx_list_incomes"
+          : domain === "projects"
+            ? "sx_list_projects"
+            : "sx_list_credentials";
     const reqId = input.pendingRequestId?.trim();
+    if (reqId && input.id !== undefined) {
+      throw new Error(
+        `Provide either 'id' (synced positive integer >= 1) or 'pendingRequestId' (from ${listTool}), not both.`
+      );
+    }
     if (reqId) {
       const pending = await this.ctx.findPendingEnvelope?.("sx", reqId);
       if (pending) {
@@ -1705,10 +2274,15 @@ export class SxOperations {
 
       const receipt = await this.ctx.lookupReceiptByRequestId?.("sx", reqId);
       if (receipt?.status === "applied" && receipt.recordId) {
+        if (receipt.op && receipt.op !== expectedCreateOp) {
+          throw new Error(
+            `Synced request '${reqId}' is '${receipt.op}', expected '${expectedCreateOp}'.`
+          );
+        }
         const numericId = Number(receipt.recordId);
         if (Number.isInteger(numericId) && numericId > 0) {
-          await this.ctx.assertActionAllowed("sx", mode, domain);
-          return { kind: "committed", id: numericId, resolvedFromSyncedReceipt: true };
+          const state = await this.ctx.assertActionAllowed("sx", mode, domain);
+          return { kind: "committed", id: numericId, state, resolvedFromSyncedReceipt: true };
         }
       }
       if (receipt) {
@@ -1719,15 +2293,17 @@ export class SxOperations {
       throw new Error(`Pending SX request '${reqId}' was not found in inbox or synced receipts.`);
     }
 
-    if (input.id === -1) {
+    if (input.id === undefined) {
       throw new Error(
-        `'id' cannot be -1 directly; pass 'pendingRequestId' from ${domain === "expenses" ? "sx_list_expenses" : "sx_list_incomes"} to ${mode} a queued un-synced entry.`
+        `Provide either synced 'id' (>= 1) or 'pendingRequestId' from ${listTool} (or chaox_list_pending) to ${mode} an entry.`
       );
     }
 
-    const id = validateId(input.id, "id");
-    await this.ctx.assertActionAllowed("sx", mode, domain);
-    return { kind: "committed", id };
+    const id = validateId(input.id, "id", {
+      hint: `Pass 'pendingRequestId' from ${listTool} (or chaox_list_pending) to ${mode} a queued unsynced entry.`
+    });
+    const state = await this.ctx.assertActionAllowed("sx", mode, domain);
+    return { kind: "committed", id, state };
   }
 
   async updateExpense(input: {
@@ -1759,7 +2335,9 @@ export class SxOperations {
     if (input.credentialId !== undefined || input.clearCredential === true) {
       await this.ctx.assertActionDomainAllowed?.("sx", "credentials");
       if (input.credentialId !== undefined) {
-        updates.credentialId = validateId(input.credentialId, "credentialId");
+        updates.credentialId = validateId(input.credentialId, "credentialId", {
+          hint: "Use a synced credential id (>= 1) from sx_list_credentials, or wait for device sync if the credential is still queued (id -1)."
+        });
       }
       if (input.clearCredential === true) {
         updates.clearCredential = true;
@@ -1826,7 +2404,10 @@ export class SxOperations {
       throw new Error("update_expense requires at least one field to update.");
     }
 
-    if (target.kind === "pending" && this.ctx.updatePendingEnvelopePayload) {
+    if (target.kind === "pending") {
+      if (!this.ctx.updatePendingEnvelopePayload) {
+        throw new Error("Updating a pending queued expense is not supported by this store.");
+      }
       const nextPayload: Record<string, unknown> = { ...target.envelope.payload, ...updates };
       const previousProject = String(target.envelope.payload.projectName ?? "").trim().toLowerCase();
       const movedProject =
@@ -1850,8 +2431,7 @@ export class SxOperations {
       };
     }
 
-    const resolvedId = target.kind === "committed" ? target.id : -1;
-    const payload: Record<string, unknown> = { id: resolvedId, ...updates };
+    const payload: Record<string, unknown> = { id: target.id, ...updates };
     const requestId = input.requestId?.trim() || generateRequestId("sx-exp-upd");
     const result = await this.ctx.enqueueInbox("sx", "update_expense", requestId, input.client, payload);
     const normalizedPayload = result.normalizedPayload as Record<string, unknown> | undefined;
@@ -1860,7 +2440,7 @@ export class SxOperations {
     return {
       ...result,
       ...(localTime && result.queued === true ? { resolvedLocalTime: localTime } : {}),
-      ...(target.kind === "committed" && target.resolvedFromSyncedReceipt ? { resolvedFromSyncedReceipt: true } : {})
+      ...(target.resolvedFromSyncedReceipt ? { resolvedFromSyncedReceipt: true } : {})
     };
   }
 
@@ -1871,7 +2451,10 @@ export class SxOperations {
     client?: string;
   }): Promise<Record<string, unknown>> {
     const target = await this.resolvePendingSxTarget("expenses", "delete", input, "record_expense");
-    if (target.kind === "pending" && this.ctx.deletePendingEnvelope) {
+    if (target.kind === "pending") {
+      if (!this.ctx.deletePendingEnvelope) {
+        throw new Error("Cancelling a pending queued expense is not supported by this store.");
+      }
       await this.ctx.deletePendingEnvelope("sx", target.requestId);
       return {
         queued: false,
@@ -1881,12 +2464,10 @@ export class SxOperations {
         requestId: target.requestId
       };
     }
-    const id = target.kind === "committed" ? target.id : validateId(input.id, "id");
+    const id = target.id;
     const requestId = input.requestId?.trim() || generateRequestId("sx-exp-del");
     const res = await this.ctx.enqueueInbox("sx", "delete_expense", requestId, input.client, { id });
-    return target.kind === "committed" && target.resolvedFromSyncedReceipt
-      ? { ...res, resolvedFromSyncedReceipt: true }
-      : res;
+    return target.resolvedFromSyncedReceipt ? { ...res, resolvedFromSyncedReceipt: true } : res;
   }
 
   async recordRefund(input: {
@@ -1901,7 +2482,9 @@ export class SxOperations {
     const state = await this.ctx.assertActionAllowed("sx", "create", "expenses");
     const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
     const timeZone = catalogTimeZone(catalog, await this.ctx.readAppTimeZone?.("sx"));
-    const paymentId = validateId(input.paymentId, "paymentId");
+    const paymentId = validateId(input.paymentId, "paymentId", {
+      hint: "Refunds require a synced expense 'paymentId' (>= 1); wait for device sync if the expense is still queued (id -1)."
+    });
     if (!Number.isFinite(input.amount) || input.amount <= 0) {
       throw new Error("Refund 'amount' must be > 0.");
     }
@@ -1930,7 +2513,9 @@ export class SxOperations {
     const state = await this.ctx.assertActionAllowed("sx", "update", "expenses");
     const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
     const timeZone = catalogTimeZone(catalog, await this.ctx.readAppTimeZone?.("sx"));
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Refund updates require a synced refund 'id' (>= 1); to cancel an unsynced queued refund, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const payload: Record<string, unknown> = { id };
     if (input.amount !== undefined) {
       if (!Number.isFinite(input.amount) || input.amount <= 0) throw new Error("Refund 'amount' must be > 0.");
@@ -1947,7 +2532,9 @@ export class SxOperations {
 
   async deleteRefund(input: { id: number; requestId?: string; client?: string }): Promise<Record<string, unknown>> {
     await this.ctx.assertActionAllowed("sx", "delete", "expenses");
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Refund deletions require a synced refund 'id' (>= 1); to cancel an unsynced queued refund, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const requestId = input.requestId?.trim() || generateRequestId("sx-ref-del");
     return this.ctx.enqueueInbox("sx", "delete_refund", requestId, input.client, { id });
   }
@@ -1998,7 +2585,9 @@ export class SxOperations {
     if (input.credentialId !== undefined || input.clearCredential === true) {
       await this.ctx.assertActionDomainAllowed?.("sx", "credentials");
       if (input.credentialId !== undefined) {
-        updates.credentialId = validateId(input.credentialId, "credentialId");
+        updates.credentialId = validateId(input.credentialId, "credentialId", {
+          hint: "Use a synced credential id (>= 1) from sx_list_credentials, or wait for device sync if the credential is still queued (id -1)."
+        });
       }
       if (input.clearCredential === true) {
         updates.clearCredential = true;
@@ -2025,7 +2614,10 @@ export class SxOperations {
     if (isoDate) updates.date = isoDate;
     if (Object.keys(updates).length === 0) throw new Error("update_income requires at least one field to update.");
 
-    if (target.kind === "pending" && this.ctx.updatePendingEnvelopePayload) {
+    if (target.kind === "pending") {
+      if (!this.ctx.updatePendingEnvelopePayload) {
+        throw new Error("Updating a pending queued income is not supported by this store.");
+      }
       const nextPayload: Record<string, unknown> = { ...target.envelope.payload, ...updates };
       const previousProject = String(target.envelope.payload.projectName ?? "").trim().toLowerCase();
       const movedProject =
@@ -2046,13 +2638,10 @@ export class SxOperations {
       };
     }
 
-    const resolvedId = target.kind === "committed" ? target.id : -1;
-    const payload: Record<string, unknown> = { id: resolvedId, ...updates };
+    const payload: Record<string, unknown> = { id: target.id, ...updates };
     const requestId = input.requestId?.trim() || generateRequestId("sx-inc-upd");
     const res = await this.ctx.enqueueInbox("sx", "update_income", requestId, input.client, payload);
-    return target.kind === "committed" && target.resolvedFromSyncedReceipt
-      ? { ...res, resolvedFromSyncedReceipt: true }
-      : res;
+    return target.resolvedFromSyncedReceipt ? { ...res, resolvedFromSyncedReceipt: true } : res;
   }
 
   async deleteIncome(input: {
@@ -2062,7 +2651,10 @@ export class SxOperations {
     client?: string;
   }): Promise<Record<string, unknown>> {
     const target = await this.resolvePendingSxTarget("incomes", "delete", input, "record_income");
-    if (target.kind === "pending" && this.ctx.deletePendingEnvelope) {
+    if (target.kind === "pending") {
+      if (!this.ctx.deletePendingEnvelope) {
+        throw new Error("Cancelling a pending queued income is not supported by this store.");
+      }
       await this.ctx.deletePendingEnvelope("sx", target.requestId);
       return {
         queued: false,
@@ -2072,12 +2664,10 @@ export class SxOperations {
         requestId: target.requestId
       };
     }
-    const id = target.kind === "committed" ? target.id : validateId(input.id, "id");
+    const id = target.id;
     const requestId = input.requestId?.trim() || generateRequestId("sx-inc-del");
     const res = await this.ctx.enqueueInbox("sx", "delete_income", requestId, input.client, { id });
-    return target.kind === "committed" && target.resolvedFromSyncedReceipt
-      ? { ...res, resolvedFromSyncedReceipt: true }
-      : res;
+    return target.resolvedFromSyncedReceipt ? { ...res, resolvedFromSyncedReceipt: true } : res;
   }
 
   async recordIncomeReversal(input: {
@@ -2092,7 +2682,9 @@ export class SxOperations {
     const state = await this.ctx.assertActionAllowed("sx", "create", "incomes");
     const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
     const timeZone = catalogTimeZone(catalog, await this.ctx.readAppTimeZone?.("sx"));
-    const incomeId = validateId(input.incomeId, "incomeId");
+    const incomeId = validateId(input.incomeId, "incomeId", {
+      hint: "Income reversals require a synced income 'incomeId' (>= 1); wait for device sync if the income is still queued (id -1)."
+    });
     if (!Number.isFinite(input.amount) || input.amount <= 0) {
       throw new Error("Income reversal 'amount' must be > 0.");
     }
@@ -2121,7 +2713,9 @@ export class SxOperations {
     const state = await this.ctx.assertActionAllowed("sx", "update", "incomes");
     const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
     const timeZone = catalogTimeZone(catalog, await this.ctx.readAppTimeZone?.("sx"));
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Income reversal updates require a synced reversal 'id' (>= 1); to cancel an unsynced queued reversal, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const payload: Record<string, unknown> = { id };
     if (input.amount !== undefined) {
       if (!Number.isFinite(input.amount) || input.amount <= 0) throw new Error("Income reversal 'amount' must be > 0.");
@@ -2138,7 +2732,9 @@ export class SxOperations {
 
   async deleteIncomeReversal(input: { id: number; requestId?: string; client?: string }): Promise<Record<string, unknown>> {
     await this.ctx.assertActionAllowed("sx", "delete", "incomes");
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Income reversal deletions require a synced reversal 'id' (>= 1); to cancel an unsynced queued reversal, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const requestId = input.requestId?.trim() || generateRequestId("sx-rev-del");
     return this.ctx.enqueueInbox("sx", "delete_income_reversal", requestId, input.client, { id });
   }
@@ -2199,7 +2795,8 @@ export class SxOperations {
   }
 
   async updateProject(input: {
-    id: number;
+    id?: number;
+    pendingRequestId?: string;
     name?: string;
     price?: number;
     currency?: string;
@@ -2212,58 +2809,142 @@ export class SxOperations {
     requestId?: string;
     client?: string;
   }): Promise<Record<string, unknown>> {
-    const state = await this.ctx.assertActionAllowed("sx", "update", "projects");
-    const id = validateId(input.id, "id");
-    const payload: Record<string, unknown> = { id };
-    const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
+    const target = await this.resolvePendingSxTarget("projects", "update", input, "create_project");
+    const catalog =
+      target.kind === "committed"
+        ? safeJsonParse<SxCatalog>(target.state.catalog_json)
+        : (await this.ctx.readAppCatalog?.<SxCatalog>("sx")) ?? null;
 
-    if (input.name !== undefined) payload.name = requireNonEmptyString(input.name, "name");
+    const updates: Record<string, unknown> = {};
+    if (input.name !== undefined) updates.name = requireNonEmptyString(input.name, "name");
     if (input.price !== undefined) {
       if (!Number.isFinite(input.price) || input.price < 0) throw new Error("Project 'price' must be >= 0.");
-      payload.price = Math.round(input.price * 100) / 100;
+      updates.price = Math.round(input.price * 100) / 100;
     }
     if (input.currency !== undefined) {
       const currency = normalizeCurrencyCode(input.currency, catalog);
-      if (currency) payload.currency = currency;
+      if (currency) updates.currency = currency;
     }
     if (input.cycle !== undefined) {
       if (!VALID_CYCLES.has(input.cycle)) throw new Error(`Invalid cycle '${input.cycle}'.`);
-      payload.cycle = input.cycle;
+      updates.cycle = input.cycle;
     }
     if (input.priceType !== undefined) {
       if (!VALID_PRICE_TYPES.has(input.priceType)) throw new Error(`Invalid priceType '${input.priceType}'.`);
-      payload.priceType = input.priceType;
+      updates.priceType = input.priceType;
     }
     if (input.projectType !== undefined) {
       if (!VALID_PROJECT_TYPES.has(input.projectType)) throw new Error(`Invalid projectType '${input.projectType}'.`);
-      payload.projectType = input.projectType;
+      updates.projectType = input.projectType;
     }
     if (input.cashFlowSides !== undefined) {
       if (!VALID_CASH_FLOW_PRESETS.has(input.cashFlowSides)) {
         throw new Error(`Invalid cashFlowSides '${input.cashFlowSides}'.`);
       }
-      payload.cashFlowSides = input.cashFlowSides;
+      updates.cashFlowSides = input.cashFlowSides;
     }
     const resolvedNotes = input.notes !== undefined ? input.notes : input.note;
-    if (resolvedNotes !== undefined) payload.notes = resolvedNotes.trim();
-    if (Object.keys(payload).length === 1) throw new Error("update_project requires at least one field to update.");
+    if (resolvedNotes !== undefined) updates.notes = resolvedNotes.trim();
+    if (Object.keys(updates).length === 0) throw new Error("update_project requires at least one field to update.");
 
+    if (target.kind === "pending") {
+      if (!this.ctx.updatePendingEnvelopePayload) {
+        throw new Error("Updating a pending queued project is not supported by this store.");
+      }
+      const oldName = typeof target.envelope.payload.name === "string" ? target.envelope.payload.name.trim() : "";
+      const newName = typeof updates.name === "string" ? updates.name.trim() : undefined;
+      const nextPayload: Record<string, unknown> = { ...target.envelope.payload, ...updates };
+      if (updates.projectType !== undefined) {
+        nextPayload.isAutoRenew = updates.projectType === "autoRenew";
+      }
+      await this.ctx.updatePendingEnvelopePayload("sx", target.requestId, nextPayload);
+
+      const cascadedPendingRequestIds: string[] = [];
+      if (newName !== undefined && oldName.length > 0 && newName !== oldName) {
+        const pending = await this.ctx.listPendingEnvelopes("sx");
+        const dependents = findPendingProjectNameDependents(pending, oldName, target.requestId);
+        for (const dep of dependents) {
+          await this.ctx.updatePendingEnvelopePayload("sx", dep.requestId, {
+            ...dep.payload,
+            projectName: newName
+          });
+          cascadedPendingRequestIds.push(dep.requestId);
+        }
+      }
+
+      return {
+        queued: true,
+        updatedPending: true,
+        app: "sx",
+        op: "update_project",
+        requestId: target.requestId,
+        normalizedPayload: nextPayload,
+        ...(cascadedPendingRequestIds.length > 0 ? { cascadedPendingRequestIds } : {})
+      };
+    }
+
+    const payload: Record<string, unknown> = { id: target.id, ...updates };
     const requestId = input.requestId?.trim() || generateRequestId("sx-proj-upd");
-    return this.ctx.enqueueInbox("sx", "update_project", requestId, input.client, payload);
+    const res = await this.ctx.enqueueInbox("sx", "update_project", requestId, input.client, payload);
+    return target.resolvedFromSyncedReceipt ? { ...res, resolvedFromSyncedReceipt: true } : res;
   }
 
-  async deleteProject(input: { id: number; requestId?: string; client?: string }): Promise<Record<string, unknown>> {
-    await this.ctx.assertActionAllowed("sx", "delete", "projects");
-    const id = validateId(input.id, "id");
-    const projects = await this.ctx.readDataset<SxProjectRecord>("sx", "projects");
-    const existing = projects?.find((p) => p.id === id);
+  async deleteProject(input: {
+    id?: number;
+    pendingRequestId?: string;
+    requestId?: string;
+    client?: string;
+  }): Promise<Record<string, unknown>> {
+    const target = await this.resolvePendingSxTarget("projects", "delete", input, "create_project");
+    if (target.kind === "pending") {
+      if (!this.ctx.deletePendingEnvelope) {
+        throw new Error("Cancelling a pending queued project is not supported by this store.");
+      }
+      const projectName = typeof target.envelope.payload.name === "string" ? target.envelope.payload.name.trim() : "";
+      if (projectName) {
+        const pending = await this.ctx.listPendingEnvelopes("sx");
+        const dependents = findPendingProjectNameDependents(pending, projectName, target.requestId);
+        if (dependents.length > 0) {
+          const listText = dependents.map((dep) => `${dep.requestId} (${dep.op})`).join(", ");
+          throw new Error(
+            `Queued project '${projectName}' (pendingRequestId: ${target.requestId}) cannot be cancelled via sx_delete_project because ${dependents.length} pending request(s) still reference it: ${listText}. Cancel or update those pending request(s) first (or call chaox_cancel_pending as a low-level override).`
+          );
+        }
+      }
+      await this.ctx.deletePendingEnvelope("sx", target.requestId);
+      return {
+        queued: false,
+        cancelledPending: true,
+        app: "sx",
+        op: "create_project",
+        requestId: target.requestId
+      };
+    }
+    const id = target.id;
+    const { items, blockingPendingByProject, fallbackBlockersByProjectId } = await this.buildOverlaidProjects();
+    const existing = items.find((p) => p.id === id);
     if (existing && !existing.deletable) {
+      const pendingBlockers = blockingPendingByProject.get(existing) ?? [];
+      const pendingSuffix =
+        pendingBlockers.length > 0
+          ? ` Pending blocking request(s): ${pendingBlockers.map((b) => `${b.requestId} (${b.op})`).join(", ")}. Cancel or update those pending request(s) first.`
+          : "";
       throw new Error(
-        `Project '${existing.name}' cannot be deleted because it has ${existing.expenseCount} expense(s), ${existing.incomeCount} income record(s), and ${existing.credentialLinkCount} credential link(s).`
+        `Project '${existing.name}' cannot be deleted because it has ${existing.expenseCount} expense(s), ${existing.incomeCount} income record(s), and ${existing.credentialLinkCount} credential link(s).${pendingSuffix}`
       );
     }
+    if (!existing) {
+      const fallbackBlockers = fallbackBlockersByProjectId.get(id) ?? [];
+      if (fallbackBlockers.length > 0) {
+        const listText = fallbackBlockers.map((b) => `${b.requestId} (${b.op})`).join(", ");
+        throw new Error(
+          `Project #${id} cannot be deleted because ${fallbackBlockers.length} pending request(s) reference it: ${listText}. Cancel or update those pending request(s) first.`
+        );
+      }
+    }
     const requestId = input.requestId?.trim() || generateRequestId("sx-proj-del");
-    return this.ctx.enqueueInbox("sx", "delete_project", requestId, input.client, { id });
+    const res = await this.ctx.enqueueInbox("sx", "delete_project", requestId, input.client, { id });
+    return target.resolvedFromSyncedReceipt ? { ...res, resolvedFromSyncedReceipt: true } : res;
   }
 
   // MARK: - Tags CRUD
@@ -2277,7 +2958,9 @@ export class SxOperations {
 
   async renameTag(input: { id: number; name: string; requestId?: string; client?: string }): Promise<Record<string, unknown>> {
     await this.ctx.assertActionAllowed("sx", "update", "tags");
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Tag renames require a synced tag 'id' (>= 1); to cancel an unsynced queued tag creation, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const name = requireNonEmptyString(input.name, "name");
     const requestId = input.requestId?.trim() || generateRequestId("sx-tag-ren");
     return this.ctx.enqueueInbox("sx", "rename_tag", requestId, input.client, { id, name });
@@ -2285,7 +2968,9 @@ export class SxOperations {
 
   async deleteTag(input: { id: number; requestId?: string; client?: string }): Promise<Record<string, unknown>> {
     await this.ctx.assertActionAllowed("sx", "delete", "tags");
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Tag deletions require a synced tag 'id' (>= 1); to cancel an unsynced queued tag creation, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const requestId = input.requestId?.trim() || generateRequestId("sx-tag-del");
     return this.ctx.enqueueInbox("sx", "delete_tag", requestId, input.client, { id });
   }
@@ -2405,7 +3090,9 @@ export class SxOperations {
     client?: string;
   }): Promise<Record<string, unknown>> {
     await this.ctx.assertActionAllowed("sx", "update", "slogans");
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Slogan updates require a synced slogan 'id' (>= 1); to cancel an unsynced queued slogan creation, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const payload: Record<string, unknown> = { id };
     if (input.text !== undefined) payload.text = requireNonEmptyString(input.text, "text");
     if (input.textZh !== undefined) payload.textZh = requireNonEmptyString(input.textZh, "textZh");
@@ -2457,7 +3144,9 @@ export class SxOperations {
 
   async deleteSlogan(input: { id: number; requestId?: string; client?: string }): Promise<Record<string, unknown>> {
     await this.ctx.assertActionAllowed("sx", "delete", "slogans");
-    const id = validateId(input.id, "id");
+    const id = validateId(input.id, "id", {
+      hint: "Slogan deletions require a synced slogan 'id' (>= 1); to cancel an unsynced queued slogan creation, call chaox_cancel_pending with its 'pendingRequestId'."
+    });
     const requestId = input.requestId?.trim() || generateRequestId("sx-slo-del");
     return this.ctx.enqueueInbox("sx", "delete_slogan", requestId, input.client, { id });
   }
@@ -2467,20 +3156,36 @@ export class SxOperations {
   async listCredentials(options: {
     query?: string;
     type?: string;
+    category?: string;
+    pinned?: boolean;
+    expiringOnly?: boolean;
+    unlinkedOnly?: boolean;
     projectId?: number;
     limit?: number;
     offset?: number;
   } = {}): Promise<Record<string, unknown>> {
     await this.ctx.assertDomainReadAllowed("sx", "credentials");
-    const [dataset, pending, projectsDataset] = await Promise.all([
+    const targetCategory = normalizeCredentialCategory(options.category);
+    const [dataset, pending, projectsDataset, timeZone] = await Promise.all([
       this.ctx.readDataset<SxCredentialRecord>("sx", "credentials"),
       this.ctx.listPendingEnvelopes("sx"),
-      this.ctx.readDataset<SxProjectRecord>("sx", "projects")
+      this.ctx.readDataset<SxProjectRecord>("sx", "projects"),
+      this.ctx.readAppTimeZone?.("sx")
     ]);
     const projectNameById = new Map((projectsDataset ?? []).map((p) => [p.id, p.name]));
-    const items: SxCredentialRecord[] = dataset
-      ? dataset.map((cred) => ({ ...cred, links: cred.links?.map((link) => ({ ...link })) ?? [] }))
-      : [];
+    const projectTypeById = new Map((projectsDataset ?? []).map((p) => [p.id, p.projectType]));
+    const projectTypeByName = new Map(
+      (projectsDataset ?? []).map((p) => [p.name.trim().toLowerCase(), p.projectType])
+    );
+    for (const env of pending) {
+      if (env.op === "create_project" && typeof env.payload.name === "string" && env.payload.name.trim()) {
+        projectTypeByName.set(
+          env.payload.name.trim().toLowerCase(),
+          typeof env.payload.projectType === "string" ? env.payload.projectType : "nonRenewal"
+        );
+      }
+    }
+    const items: SxCredentialRecord[] = dataset ? dataset.map(sanitizeCredentialRecord) : [];
     const byId = new Map(items.map((cred) => [cred.id, cred]));
 
     for (const env of pending) {
@@ -2492,32 +3197,52 @@ export class SxOperations {
             : linkedProjId !== null
               ? projectNameById.get(linkedProjId) ?? null
               : null;
+        const resolvedProjectType =
+          linkedProjId !== null && projectTypeById.has(linkedProjId)
+            ? projectTypeById.get(linkedProjId)
+            : linkedProjName
+              ? projectTypeByName.get(linkedProjName.toLowerCase())
+              : undefined;
         const hasLink = linkedProjId !== null || linkedProjName !== null;
-        const links = hasLink
-          ? [
-              {
-                projectId: linkedProjId ?? -1,
-                projectName: linkedProjName ?? "",
-                startDate: typeof env.payload.startDate === "string" ? env.payload.startDate : env.createdAt,
-                hasStartDate: Boolean(
-                  env.payload.hasStartDate ??
-                    (env.payload.startDate !== undefined || env.payload.isAutoRenew === true)
-                ),
-                endDate: typeof env.payload.endDate === "string" ? env.payload.endDate : null,
-                isAutoRenew: Boolean(env.payload.isAutoRenew),
-                nextRenewalDate:
-                  typeof env.payload.nextRenewalDate === "string" ? env.payload.nextRenewalDate : null,
-                renewalHour: typeof env.payload.renewalHour === "number" ? env.payload.renewalHour : 0,
-                renewalWeekdays: typeof env.payload.renewalWeekdays === "number" ? env.payload.renewalWeekdays : 127
-              }
-            ]
-          : [];
+        const links: SxCredentialLinkRecord[] = [];
+        if (hasLink) {
+          const baseLink: SxCredentialLinkRecord = {
+            projectId: linkedProjId ?? -1,
+            projectName: linkedProjName ?? "",
+            ...(resolvedProjectType ? { projectType: resolvedProjectType } : {}),
+            startDate: env.createdAt,
+            hasStartDate: false,
+            endDate: null,
+            isAutoRenew: false,
+            nextRenewalDate: null,
+            effectiveNextRenewalDate: null,
+            renewalHour: 0,
+            renewalWeekdays: 127,
+            pendingStatus: "queued_create",
+            pendingRequestId: env.requestId
+          };
+          applyLinkDateRulesOverlay(baseLink, env.payload);
+          links.push(baseLink);
+        }
         items.unshift({
           id: -1,
           username: String(env.payload.username ?? ""),
           type: String(env.payload.type ?? ""),
           website: String(env.payload.website ?? ""),
           issuer: String(env.payload.issuer ?? ""),
+          category: typeof env.payload.category === "string" ? env.payload.category : "login",
+          email: typeof env.payload.email === "string" ? env.payload.email : "",
+          phone: typeof env.payload.phone === "string" ? env.payload.phone : "",
+          additionalWebsites: Array.isArray(env.payload.additionalWebsites)
+            ? (env.payload.additionalWebsites as unknown[]).map(String)
+            : [],
+          isPinned: Boolean(env.payload.isPinned),
+          expiresAt: typeof env.payload.expiresAt === "string" ? env.payload.expiresAt : null,
+          updatedAt: env.createdAt,
+          hasPassword: false,
+          hasTotp: false,
+          hasCustomFields: false,
+          createdAt: env.createdAt,
           linkCount: hasLink ? 1 : 0,
           links,
           pendingStatus: "queued_create",
@@ -2530,6 +3255,16 @@ export class SxOperations {
           if (typeof env.payload.type === "string") target.type = env.payload.type;
           if (typeof env.payload.website === "string") target.website = env.payload.website;
           if (typeof env.payload.issuer === "string") target.issuer = env.payload.issuer;
+          if (typeof env.payload.category === "string") target.category = env.payload.category;
+          if (typeof env.payload.email === "string") target.email = env.payload.email;
+          if (typeof env.payload.phone === "string") target.phone = env.payload.phone;
+          if (Array.isArray(env.payload.additionalWebsites)) {
+            target.additionalWebsites = (env.payload.additionalWebsites as unknown[]).map(String);
+          }
+          if (typeof env.payload.isPinned === "boolean") target.isPinned = env.payload.isPinned;
+          if (env.payload.clearExpiresAt === true) target.expiresAt = null;
+          else if (typeof env.payload.expiresAt === "string") target.expiresAt = env.payload.expiresAt;
+          target.updatedAt = env.createdAt;
           target.pendingStatus = "queued_update";
           target.pendingRequestId = env.requestId;
         }
@@ -2544,20 +3279,22 @@ export class SxOperations {
         const projId = Number(env.payload.projectId);
         if (target && Number.isInteger(projId)) {
           const existingIdx = target.links.findIndex((l) => l.projectId === projId);
-          const nextLink = {
+          const nextLink: SxCredentialLinkRecord = {
             projectId: projId,
             projectName: projectNameById.get(projId) ?? "",
-            startDate: typeof env.payload.startDate === "string" ? env.payload.startDate : env.createdAt,
-            hasStartDate: Boolean(
-              env.payload.hasStartDate ??
-                (env.payload.startDate !== undefined || env.payload.isAutoRenew === true)
-            ),
-            endDate: typeof env.payload.endDate === "string" ? env.payload.endDate : null,
-            isAutoRenew: Boolean(env.payload.isAutoRenew),
-            nextRenewalDate: typeof env.payload.nextRenewalDate === "string" ? env.payload.nextRenewalDate : null,
-            renewalHour: typeof env.payload.renewalHour === "number" ? env.payload.renewalHour : 0,
-            renewalWeekdays: typeof env.payload.renewalWeekdays === "number" ? env.payload.renewalWeekdays : 127
+            ...(projectTypeById.has(projId) ? { projectType: projectTypeById.get(projId) } : {}),
+            startDate: env.createdAt,
+            hasStartDate: false,
+            endDate: null,
+            isAutoRenew: false,
+            nextRenewalDate: null,
+            effectiveNextRenewalDate: null,
+            renewalHour: 0,
+            renewalWeekdays: 127,
+            pendingStatus: "queued_create",
+            pendingRequestId: env.requestId
           };
+          applyLinkDateRulesOverlay(nextLink, env.payload);
           if (existingIdx >= 0) target.links[existingIdx] = nextLink;
           else target.links.push(nextLink);
           target.linkCount = target.links.length;
@@ -2569,17 +3306,10 @@ export class SxOperations {
         const projId = Number(env.payload.projectId);
         const link = target?.links.find((l) => l.projectId === projId);
         if (target && link) {
-          if (typeof env.payload.startDate === "string") link.startDate = env.payload.startDate;
-          if (typeof env.payload.hasStartDate === "boolean") link.hasStartDate = env.payload.hasStartDate;
-          if (env.payload.clearEndDate === true) link.endDate = null;
-          else if (typeof env.payload.endDate === "string") link.endDate = env.payload.endDate;
-          if (typeof env.payload.isAutoRenew === "boolean") link.isAutoRenew = env.payload.isAutoRenew;
-          if (env.payload.clearNextRenewalDate === true) link.nextRenewalDate = null;
-          else if (typeof env.payload.nextRenewalDate === "string") {
-            link.nextRenewalDate = env.payload.nextRenewalDate;
-          }
-          if (typeof env.payload.renewalHour === "number") link.renewalHour = env.payload.renewalHour;
-          if (typeof env.payload.renewalWeekdays === "number") link.renewalWeekdays = env.payload.renewalWeekdays;
+          applyLinkDateRulesOverlay(link, env.payload);
+          delete link.isExpiringSoon;
+          link.pendingStatus = "queued_update";
+          link.pendingRequestId = env.requestId;
           target.pendingStatus = "queued_update";
           target.pendingRequestId = env.requestId;
         }
@@ -2600,11 +3330,35 @@ export class SxOperations {
       const targetType = options.type.trim().toLowerCase();
       filtered = filtered.filter((c) => c.type.toLowerCase() === targetType);
     }
+    if (targetCategory) {
+      filtered = filtered.filter((c) => (c.category ?? "login").toLowerCase() === targetCategory.toLowerCase());
+    }
+    if (typeof options.pinned === "boolean") {
+      filtered = filtered.filter((c) => Boolean(c.isPinned) === options.pinned);
+    }
+    if (options.unlinkedOnly === true) {
+      filtered = filtered.filter((c) => c.links.length === 0);
+    }
+    if (options.expiringOnly === true) {
+      filtered = filtered.filter((c) => isCredentialExpiringSoon(c, timeZone));
+    }
     if (typeof options.projectId === "number") {
       filtered = filtered.filter((c) => c.links.some((link) => link.projectId === options.projectId));
     }
     if (options.query?.trim()) {
-      filtered = filtered.filter((c) => matchesQuery(options.query, [c.username, c.website, c.type, c.issuer]));
+      filtered = filtered.filter((c) =>
+        matchesQuery(options.query, [
+          c.username,
+          c.website,
+          ...(c.additionalWebsites ?? []),
+          c.type,
+          c.issuer,
+          c.category,
+          c.email,
+          c.phone,
+          ...c.links.map((l) => l.projectName)
+        ])
+      );
     }
     const { limit, offset } = normalizePagination(options);
     return {
@@ -2665,6 +3419,12 @@ export class SxOperations {
     website?: string;
     type?: string;
     issuer?: string;
+    category?: string;
+    email?: string;
+    phone?: string;
+    additionalWebsites?: string[];
+    isPinned?: boolean;
+    expiresAt?: string;
     projectId?: number;
     projectName?: string;
     isAutoRenew?: boolean;
@@ -2683,14 +3443,25 @@ export class SxOperations {
     if (input.projectId !== undefined && rawProjectName) {
       throw new Error("Provide either 'projectId' or 'projectName', not both.");
     }
+    const category = normalizeCredentialCategory(input.category);
+    const additionalWebsites = normalizeAdditionalWebsites(input.additionalWebsites);
     const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
     const timeZone = catalogTimeZone(catalog, await this.ctx.readAppTimeZone?.("sx"));
+    const expiresAt = resolveSxTimestamp(input.expiresAt, "expiresAt", { timeZone, defaultLocalHour: 0 });
     const payload: Record<string, unknown> = { username };
     if (input.website !== undefined) payload.website = input.website.trim();
     if (input.type !== undefined) payload.type = input.type.trim();
     if (input.issuer !== undefined) payload.issuer = input.issuer.trim();
+    if (category !== undefined) payload.category = category;
+    if (input.email !== undefined) payload.email = input.email.trim();
+    if (input.phone !== undefined) payload.phone = input.phone.trim();
+    if (additionalWebsites !== undefined) payload.additionalWebsites = additionalWebsites;
+    if (input.isPinned !== undefined) payload.isPinned = Boolean(input.isPinned);
+    if (expiresAt) payload.expiresAt = expiresAt;
     if (input.projectId !== undefined) {
-      payload.projectId = validateId(input.projectId, "projectId");
+      payload.projectId = validateId(input.projectId, "projectId", {
+        hint: "Use a synced project 'projectId' (>= 1), or pass 'projectName' instead to link against a queued unsynced project."
+      });
     } else if (rawProjectName) {
       const pendingProjects = await this.listPendingCreatedProjects();
       const catalogMatch = catalog?.projects?.find(
@@ -2717,33 +3488,107 @@ export class SxOperations {
   }
 
   async updateCredential(input: {
-    id: number;
+    id?: number;
+    pendingRequestId?: string;
     username?: string;
     website?: string;
     type?: string;
     issuer?: string;
+    category?: string;
+    email?: string;
+    phone?: string;
+    additionalWebsites?: string[];
+    isPinned?: boolean;
+    expiresAt?: string;
+    clearExpiresAt?: boolean;
     requestId?: string;
     client?: string;
   }): Promise<Record<string, unknown>> {
-    await this.ctx.assertActionAllowed("sx", "update", "credentials");
-    const id = validateId(input.id, "id");
-    const payload: Record<string, unknown> = { id };
-    if (input.username !== undefined) payload.username = requireNonEmptyString(input.username, "username");
-    if (input.website !== undefined) payload.website = input.website.trim();
-    if (input.type !== undefined) payload.type = input.type.trim();
-    if (input.issuer !== undefined) payload.issuer = input.issuer.trim();
-    if (Object.keys(payload).length === 1) {
-      throw new Error("update_credential requires at least one of username, website, type, or issuer.");
+    const target = await this.resolvePendingSxTarget("credentials", "update", input, "create_credential");
+    if (input.clearExpiresAt && input.expiresAt !== undefined) {
+      throw new Error("Cannot combine 'expiresAt' with 'clearExpiresAt: true'.");
     }
+    const category = normalizeCredentialCategory(input.category);
+    const additionalWebsites = normalizeAdditionalWebsites(input.additionalWebsites);
+    const [catalog, fallbackTz] = await Promise.all([
+      target.kind === "committed"
+        ? Promise.resolve(safeJsonParse<SxCatalog>(target.state.catalog_json))
+        : this.ctx.readAppCatalog?.<SxCatalog>("sx") ?? Promise.resolve(null),
+      this.ctx.readAppTimeZone?.("sx") ?? Promise.resolve(undefined)
+    ]);
+    const timeZone = catalogTimeZone(catalog, fallbackTz);
+    const updates: Record<string, unknown> = {};
+    if (input.username !== undefined) updates.username = requireNonEmptyString(input.username, "username");
+    if (input.website !== undefined) updates.website = input.website.trim();
+    if (input.type !== undefined) updates.type = input.type.trim();
+    if (input.issuer !== undefined) updates.issuer = input.issuer.trim();
+    if (category !== undefined) updates.category = category;
+    if (input.email !== undefined) updates.email = input.email.trim();
+    if (input.phone !== undefined) updates.phone = input.phone.trim();
+    if (additionalWebsites !== undefined) updates.additionalWebsites = additionalWebsites;
+    if (input.isPinned !== undefined) updates.isPinned = Boolean(input.isPinned);
+    if (input.clearExpiresAt) {
+      updates.clearExpiresAt = true;
+    } else if (input.expiresAt !== undefined) {
+      const resolved = resolveSxTimestamp(input.expiresAt, "expiresAt", { timeZone, defaultLocalHour: 0 });
+      if (resolved) updates.expiresAt = resolved;
+    }
+    if (Object.keys(updates).length === 0) {
+      throw new Error(
+        "update_credential requires at least one of username, website, type, issuer, category, email, phone, additionalWebsites, isPinned, expiresAt, or clearExpiresAt."
+      );
+    }
+
+    if (target.kind === "pending") {
+      if (!this.ctx.updatePendingEnvelopePayload) {
+        throw new Error("Updating a pending queued credential is not supported by this store.");
+      }
+      const nextPayload: Record<string, unknown> = { ...target.envelope.payload, ...updates };
+      if (input.clearExpiresAt) {
+        delete nextPayload.expiresAt;
+        delete nextPayload.clearExpiresAt;
+      }
+      await this.ctx.updatePendingEnvelopePayload("sx", target.requestId, nextPayload);
+      return {
+        queued: true,
+        updatedPending: true,
+        app: "sx",
+        op: "update_credential",
+        requestId: target.requestId,
+        normalizedPayload: nextPayload
+      };
+    }
+
+    const payload: Record<string, unknown> = { id: target.id, ...updates };
     const requestId = input.requestId?.trim() || generateRequestId("sx-cred-upd");
-    return this.ctx.enqueueInbox("sx", "update_credential", requestId, input.client, payload);
+    const res = await this.ctx.enqueueInbox("sx", "update_credential", requestId, input.client, payload);
+    return target.resolvedFromSyncedReceipt ? { ...res, resolvedFromSyncedReceipt: true } : res;
   }
 
-  async deleteCredential(input: { id: number; requestId?: string; client?: string }): Promise<Record<string, unknown>> {
-    await this.ctx.assertActionAllowed("sx", "delete", "credentials");
-    const id = validateId(input.id, "id");
+  async deleteCredential(input: {
+    id?: number;
+    pendingRequestId?: string;
+    requestId?: string;
+    client?: string;
+  }): Promise<Record<string, unknown>> {
+    const target = await this.resolvePendingSxTarget("credentials", "delete", input, "create_credential");
+    if (target.kind === "pending") {
+      if (!this.ctx.deletePendingEnvelope) {
+        throw new Error("Cancelling a pending queued credential is not supported by this store.");
+      }
+      await this.ctx.deletePendingEnvelope("sx", target.requestId);
+      return {
+        queued: false,
+        cancelledPending: true,
+        app: "sx",
+        op: "create_credential",
+        requestId: target.requestId
+      };
+    }
+    const id = target.id;
     const requestId = input.requestId?.trim() || generateRequestId("sx-cred-del");
-    return this.ctx.enqueueInbox("sx", "delete_credential", requestId, input.client, { id });
+    const res = await this.ctx.enqueueInbox("sx", "delete_credential", requestId, input.client, { id });
+    return target.resolvedFromSyncedReceipt ? { ...res, resolvedFromSyncedReceipt: true } : res;
   }
 
   async linkCredential(input: {
@@ -2762,8 +3607,10 @@ export class SxOperations {
     const state = await this.ctx.assertActionAllowed("sx", "create", "credentials");
     const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
     const timeZone = catalogTimeZone(catalog, await this.ctx.readAppTimeZone?.("sx"));
-    const credentialId = validateId(input.credentialId, "credentialId");
-    const projectId = validateId(input.projectId, "projectId");
+    const linkHint =
+      "Credential link operations require synced positive IDs (>= 1); wait for device sync if the credential or project is still queued (id -1). For a brand-new credential on a queued project, pass 'projectName' on sx_create_credential.";
+    const credentialId = validateId(input.credentialId, "credentialId", { hint: linkHint });
+    const projectId = validateId(input.projectId, "projectId", { hint: linkHint });
     const payload: Record<string, unknown> = {
       credentialId,
       projectId,
@@ -2791,8 +3638,10 @@ export class SxOperations {
     const state = await this.ctx.assertActionAllowed("sx", "update", "credentials");
     const catalog = safeJsonParse<SxCatalog>(state.catalog_json);
     const timeZone = catalogTimeZone(catalog, await this.ctx.readAppTimeZone?.("sx"));
-    const credentialId = validateId(input.credentialId, "credentialId");
-    const projectId = validateId(input.projectId, "projectId");
+    const linkHint =
+      "Credential link updates require synced positive IDs (>= 1); wait for device sync if the credential or project is still queued (id -1).";
+    const credentialId = validateId(input.credentialId, "credentialId", { hint: linkHint });
+    const projectId = validateId(input.projectId, "projectId", { hint: linkHint });
     const scheduleFields = this.buildCredentialLinkSchedulePayload(input, timeZone);
     if (Object.keys(scheduleFields).length === 0) {
       throw new Error("update_credential_link requires at least one date or renewal setting to update.");
@@ -2809,8 +3658,10 @@ export class SxOperations {
     client?: string;
   }): Promise<Record<string, unknown>> {
     await this.ctx.assertActionAllowed("sx", "delete", "credentials");
-    const credentialId = validateId(input.credentialId, "credentialId");
-    const projectId = validateId(input.projectId, "projectId");
+    const linkHint =
+      "Unlinking a credential requires synced positive IDs (>= 1); wait for device sync if the credential or project is still queued (id -1).";
+    const credentialId = validateId(input.credentialId, "credentialId", { hint: linkHint });
+    const projectId = validateId(input.projectId, "projectId", { hint: linkHint });
     const requestId = input.requestId?.trim() || generateRequestId("sx-cred-unlnk");
     return this.ctx.enqueueInbox("sx", "unlink_credential", requestId, input.client, { credentialId, projectId });
   }

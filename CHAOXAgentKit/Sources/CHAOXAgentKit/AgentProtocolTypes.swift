@@ -9,6 +9,7 @@ public enum AgentAppID: String, Codable, Sendable, CaseIterable {
     case bx
     case gx
     case csteix
+    case xyz
 
     public var defaultDomains: [String] {
         switch self {
@@ -18,6 +19,8 @@ public enum AgentAppID: String, Codable, Sendable, CaseIterable {
             ["projects", "expenses", "incomes", "tags", "slogans"]
         case .csteix:
             ["wuxu", "dwell", "meditation", "marks"]
+        case .xyz:
+            ["books", "highlights", "bookmarks", "recents"]
         case .gx:
             []
         }
@@ -63,7 +66,9 @@ public enum AgentPermissionTier: String, Codable, Sendable, CaseIterable {
         "record_skin",
         "record_toilet",
         "add_workout_exercise",
-        "create_wuxu"
+        "create_wuxu",
+        "create_highlight",
+        "create_bookmark"
     ]
 }
 
@@ -202,6 +207,8 @@ public struct AgentPermissionPolicy: Codable, Sendable, Equatable {
             Self.sxOperationRules[operation]
         case .csteix:
             Self.csteixOperationRules[operation]
+        case .xyz:
+            Self.xyzOperationRules[operation]
         case .gx:
             nil
         }
@@ -218,6 +225,8 @@ public struct AgentPermissionPolicy: Codable, Sendable, Equatable {
         "update_toilet": (.update, "toilet"),
         "delete_toilet": (.delete, "toilet"),
         "add_workout_exercise": (.create, "workouts"),
+        "set_workout_exercises": (.update, "workouts"),
+        "record_workout_exercises": (.update, "workouts"),
         "update_workout_exercise": (.update, "workouts"),
         "delete_workout_exercise": (.delete, "workouts"),
         "reorder_workout_exercises": (.update, "workouts"),
@@ -259,6 +268,17 @@ public struct AgentPermissionPolicy: Codable, Sendable, Equatable {
         "update_wuxu": (.update, "wuxu"),
         "delete_wuxu": (.delete, "wuxu"),
         "restore_wuxu": (.update, "wuxu")
+    ]
+
+    private static let xyzOperationRules: [String: (action: AgentPermissionAction, domain: String)] = [
+        "update_book": (.update, "books"),
+        "delete_book": (.delete, "books"),
+        "create_highlight": (.create, "highlights"),
+        "update_highlight": (.update, "highlights"),
+        "delete_highlight": (.delete, "highlights"),
+        "create_bookmark": (.create, "bookmarks"),
+        "update_bookmark": (.update, "bookmarks"),
+        "delete_bookmark": (.delete, "bookmarks")
     ]
 }
 
@@ -571,10 +591,15 @@ public struct AgentExchangeStatus: Sendable, Equatable {
     public var remoteEndpointURL: String?
     public var tokenMode: AgentTokenMode
     public var hasSavedMCPToken: Bool
+    public var attentionAcknowledgedAt: Date?
 
     public var attentionReceiptCount: Int {
-        self.recentReceipts.prefix(6).count { receipt in
-            receipt.status == .rejected || receipt.status == .failed
+        self.recentReceipts.count { receipt in
+            guard receipt.status == .rejected || receipt.status == .failed else { return false }
+            if let acknowledgedAt = self.attentionAcknowledgedAt {
+                return receipt.processedAt > acknowledgedAt
+            }
+            return true
         }
     }
 
@@ -592,7 +617,8 @@ public struct AgentExchangeStatus: Sendable, Equatable {
         lastError: String? = nil,
         remoteEndpointURL: String? = nil,
         tokenMode: AgentTokenMode = .legacy,
-        hasSavedMCPToken: Bool = false
+        hasSavedMCPToken: Bool = false,
+        attentionAcknowledgedAt: Date? = nil
     ) {
         self.isConfigured = isConfigured
         self.permission = permission
@@ -608,6 +634,7 @@ public struct AgentExchangeStatus: Sendable, Equatable {
         self.remoteEndpointURL = remoteEndpointURL
         self.tokenMode = tokenMode
         self.hasSavedMCPToken = hasSavedMCPToken
+        self.attentionAcknowledgedAt = attentionAcknowledgedAt
     }
 }
 

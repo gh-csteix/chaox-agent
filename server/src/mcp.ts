@@ -43,10 +43,10 @@ function parseMcpScope(url: URL, options: McpRequestOptions = {}): McpScope {
     for (const part of rawApps.split(",")) {
       const cleaned = part.trim().toLowerCase();
       if (!cleaned) continue;
-      if (cleaned !== "sx" && cleaned !== "bx" && cleaned !== "csteix") {
+      if (cleaned !== "sx" && cleaned !== "bx" && cleaned !== "csteix" && cleaned !== "xyz") {
         throw new HttpError(
           400,
-          `Invalid MCP 'apps' filter '${part}'. Allowed values: sx, bx, csteix.`
+          `Invalid MCP 'apps' filter '${part}'. Allowed values: sx, bx, csteix, xyz.`
         );
       }
       apps.add(cleaned);
@@ -72,6 +72,7 @@ function isToolAllowedInScope(tool: McpToolDefinition, scope: McpScope): boolean
     if (tool.name.startsWith("sx_")) return scope.apps.has("sx");
     if (tool.name.startsWith("bx_")) return scope.apps.has("bx");
     if (tool.name.startsWith("csteix_")) return scope.apps.has("csteix");
+    if (tool.name.startsWith("xyz_")) return scope.apps.has("xyz");
   }
   return true;
 }
@@ -135,6 +136,15 @@ function optNum(args: Record<string, unknown>, key: string): number | undefined 
   return typeof args[key] === "number" ? (args[key] as number) : undefined;
 }
 
+function strictReqId(args: Record<string, unknown>, key: string): number {
+  return typeof args[key] === "number" ? (args[key] as number) : Number.NaN;
+}
+
+function strictOptId(args: Record<string, unknown>, key: string): number | undefined {
+  if (args[key] === undefined) return undefined;
+  return typeof args[key] === "number" ? (args[key] as number) : Number.NaN;
+}
+
 function optRawValue(args: Record<string, unknown>, key: string): unknown {
   return args[key] === undefined ? undefined : args[key];
 }
@@ -145,6 +155,23 @@ function optBool(args: Record<string, unknown>, key: string): boolean | undefine
 
 function optStrArr(args: Record<string, unknown>, key: string): string[] | undefined {
   return Array.isArray(args[key]) ? (args[key] as unknown[]).map(String) : undefined;
+}
+
+const FORBIDDEN_CREDENTIAL_SECRET_FIELDS = [
+  "password",
+  "authenticator",
+  "recoveryCodes",
+  "notes",
+  "customFields"
+] as const;
+
+function assertNoCredentialSecrets(args: Record<string, unknown>): void {
+  const present = FORBIDDEN_CREDENTIAL_SECRET_FIELDS.filter((field) => args[field] !== undefined);
+  if (present.length > 0) {
+    throw new Error(
+      `Vault secret field(s) [${present.join(", ")}] are strictly local to SX Credential Vault and cannot be sent over MCP.`
+    );
+  }
 }
 
 async function dispatchTool(
@@ -268,11 +295,11 @@ async function dispatchTool(
       });
     case "sx_update_expense":
       return store.sx.updateExpense({
-        id: optNum(args, "id"),
+        id: strictOptId(args, "id"),
         pendingRequestId: optStr(args, "pendingRequestId"),
         amount: optNum(args, "amount"),
         projectName: optStr(args, "projectName"),
-        credentialId: optNum(args, "credentialId"),
+        credentialId: strictOptId(args, "credentialId"),
         clearCredential: optBool(args, "clearCredential"),
         currency: optStr(args, "currency"),
         tags: optStrArr(args, "tags"),
@@ -284,14 +311,14 @@ async function dispatchTool(
       });
     case "sx_delete_expense":
       return store.sx.deleteExpense({
-        id: optNum(args, "id"),
+        id: strictOptId(args, "id"),
         pendingRequestId: optStr(args, "pendingRequestId"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
     case "sx_record_refund":
       return store.sx.recordRefund({
-        paymentId: Number(args.paymentId),
+        paymentId: strictReqId(args, "paymentId"),
         amount: Number(args.amount),
         note: optStr(args, "note") ?? optStr(args, "notes"),
         date: optStr(args, "date"),
@@ -300,7 +327,7 @@ async function dispatchTool(
       });
     case "sx_update_refund":
       return store.sx.updateRefund({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         amount: optNum(args, "amount"),
         note: optStr(args, "note") ?? optStr(args, "notes"),
         date: optStr(args, "date"),
@@ -309,7 +336,7 @@ async function dispatchTool(
       });
     case "sx_delete_refund":
       return store.sx.deleteRefund({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
@@ -335,11 +362,11 @@ async function dispatchTool(
       });
     case "sx_update_income":
       return store.sx.updateIncome({
-        id: optNum(args, "id"),
+        id: strictOptId(args, "id"),
         pendingRequestId: optStr(args, "pendingRequestId"),
         amount: optNum(args, "amount"),
         projectName: optStr(args, "projectName"),
-        credentialId: optNum(args, "credentialId"),
+        credentialId: strictOptId(args, "credentialId"),
         clearCredential: optBool(args, "clearCredential"),
         currency: optStr(args, "currency"),
         tags: optStrArr(args, "tags"),
@@ -350,14 +377,14 @@ async function dispatchTool(
       });
     case "sx_delete_income":
       return store.sx.deleteIncome({
-        id: optNum(args, "id"),
+        id: strictOptId(args, "id"),
         pendingRequestId: optStr(args, "pendingRequestId"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
     case "sx_record_income_reversal":
       return store.sx.recordIncomeReversal({
-        incomeId: Number(args.incomeId),
+        incomeId: strictReqId(args, "incomeId"),
         amount: Number(args.amount),
         note: optStr(args, "note") ?? optStr(args, "notes"),
         date: optStr(args, "date"),
@@ -366,7 +393,7 @@ async function dispatchTool(
       });
     case "sx_update_income_reversal":
       return store.sx.updateIncomeReversal({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         amount: optNum(args, "amount"),
         note: optStr(args, "note") ?? optStr(args, "notes"),
         date: optStr(args, "date"),
@@ -375,7 +402,7 @@ async function dispatchTool(
       });
     case "sx_delete_income_reversal":
       return store.sx.deleteIncomeReversal({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
@@ -397,7 +424,8 @@ async function dispatchTool(
       });
     case "sx_update_project":
       return store.sx.updateProject({
-        id: Number(args.id),
+        id: strictOptId(args, "id"),
+        pendingRequestId: optStr(args, "pendingRequestId"),
         name: optStr(args, "name"),
         price: optNum(args, "price"),
         currency: optStr(args, "currency"),
@@ -411,7 +439,8 @@ async function dispatchTool(
       });
     case "sx_delete_project":
       return store.sx.deleteProject({
-        id: Number(args.id),
+        id: strictOptId(args, "id"),
+        pendingRequestId: optStr(args, "pendingRequestId"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
@@ -423,14 +452,14 @@ async function dispatchTool(
       });
     case "sx_rename_tag":
       return store.sx.renameTag({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         name: String(args.name ?? ""),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
     case "sx_delete_tag":
       return store.sx.deleteTag({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
@@ -450,7 +479,7 @@ async function dispatchTool(
       });
     case "sx_update_slogan":
       return store.sx.updateSlogan({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         text: optStr(args, "text"),
         textZh: optStr(args, "textZh"),
         textEn: optStr(args, "textEn"),
@@ -465,7 +494,7 @@ async function dispatchTool(
       });
     case "sx_delete_slogan":
       return store.sx.deleteSlogan({
-        id: Number(args.id),
+        id: strictReqId(args, "id"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
@@ -473,17 +502,28 @@ async function dispatchTool(
       return store.sx.listCredentials({
         query: optStr(args, "query"),
         type: optStr(args, "type"),
+        category: optStr(args, "category"),
+        pinned: optBool(args, "pinned"),
+        expiringOnly: optBool(args, "expiringOnly"),
+        unlinkedOnly: optBool(args, "unlinkedOnly"),
         projectId: optNum(args, "projectId"),
         limit: optNum(args, "limit"),
         offset: optNum(args, "offset")
       });
     case "sx_create_credential":
+      assertNoCredentialSecrets(args);
       return store.sx.createCredential({
         username: String(args.username ?? ""),
         website: optStr(args, "website"),
         type: optStr(args, "type"),
         issuer: optStr(args, "issuer"),
-        projectId: optNum(args, "projectId"),
+        category: optStr(args, "category"),
+        email: optStr(args, "email"),
+        phone: optStr(args, "phone"),
+        additionalWebsites: optStrArr(args, "additionalWebsites"),
+        isPinned: optBool(args, "isPinned"),
+        expiresAt: optStr(args, "expiresAt"),
+        projectId: strictOptId(args, "projectId"),
         projectName: optStr(args, "projectName"),
         isAutoRenew: optBool(args, "isAutoRenew"),
         startDate: optStr(args, "startDate"),
@@ -496,25 +536,35 @@ async function dispatchTool(
         client: optStr(args, "client")
       });
     case "sx_update_credential":
+      assertNoCredentialSecrets(args);
       return store.sx.updateCredential({
-        id: Number(args.id),
+        id: strictOptId(args, "id"),
+        pendingRequestId: optStr(args, "pendingRequestId"),
         username: optStr(args, "username"),
         website: optStr(args, "website"),
         type: optStr(args, "type"),
         issuer: optStr(args, "issuer"),
+        category: optStr(args, "category"),
+        email: optStr(args, "email"),
+        phone: optStr(args, "phone"),
+        additionalWebsites: optStrArr(args, "additionalWebsites"),
+        isPinned: optBool(args, "isPinned"),
+        expiresAt: optStr(args, "expiresAt"),
+        clearExpiresAt: optBool(args, "clearExpiresAt"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
     case "sx_delete_credential":
       return store.sx.deleteCredential({
-        id: Number(args.id),
+        id: strictOptId(args, "id"),
+        pendingRequestId: optStr(args, "pendingRequestId"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
     case "sx_link_credential":
       return store.sx.linkCredential({
-        credentialId: Number(args.credentialId),
-        projectId: Number(args.projectId),
+        credentialId: strictReqId(args, "credentialId"),
+        projectId: strictReqId(args, "projectId"),
         isAutoRenew: optBool(args, "isAutoRenew"),
         startDate: optStr(args, "startDate"),
         hasStartDate: optBool(args, "hasStartDate"),
@@ -527,8 +577,8 @@ async function dispatchTool(
       });
     case "sx_update_credential_link":
       return store.sx.updateCredentialLink({
-        credentialId: Number(args.credentialId),
-        projectId: Number(args.projectId),
+        credentialId: strictReqId(args, "credentialId"),
+        projectId: strictReqId(args, "projectId"),
         isAutoRenew: optBool(args, "isAutoRenew"),
         startDate: optStr(args, "startDate"),
         hasStartDate: optBool(args, "hasStartDate"),
@@ -543,8 +593,8 @@ async function dispatchTool(
       });
     case "sx_unlink_credential":
       return store.sx.unlinkCredential({
-        credentialId: Number(args.credentialId),
-        projectId: Number(args.projectId),
+        credentialId: strictReqId(args, "credentialId"),
+        projectId: strictReqId(args, "projectId"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
@@ -609,6 +659,7 @@ async function dispatchTool(
     case "bx_record_food":
       return store.bx.recordFood({
         name: String(args.name ?? ""),
+        note: optStr(args, "note"),
         mealType: optStr(args, "mealType"),
         calories: optNum(args, "calories"),
         recordedAt: optStr(args, "recordedAt"),
@@ -619,6 +670,8 @@ async function dispatchTool(
       return store.bx.updateFood({
         id: String(args.id ?? ""),
         name: optStr(args, "name"),
+        note: optStr(args, "note"),
+        clearNote: optBool(args, "clearNote"),
         mealType: optStr(args, "mealType"),
         calories: optNum(args, "calories"),
         clearCalories: optBool(args, "clearCalories"),
@@ -637,6 +690,7 @@ async function dispatchTool(
         product: String(args.product ?? ""),
         name: optStr(args, "name"),
         brand: optStr(args, "brand"),
+        note: optStr(args, "note"),
         recordedAt: optStr(args, "recordedAt"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
@@ -646,6 +700,8 @@ async function dispatchTool(
         id: String(args.id ?? ""),
         product: optStr(args, "product"),
         name: optStr(args, "name"),
+        note: optStr(args, "note"),
+        clearNote: optBool(args, "clearNote"),
         recordedAt: optStr(args, "recordedAt"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
@@ -685,18 +741,34 @@ async function dispatchTool(
       });
     case "bx_add_workout_exercise":
       return store.bx.addWorkoutExercise({
-        workoutId: String(args.workoutId ?? ""),
+        workoutId: optStr(args, "workoutId"),
+        workoutDate: optStr(args, "workoutDate"),
         exercise: String(args.exercise ?? ""),
         setGroups: args.setGroups,
+        setsText: optStr(args, "setsText"),
         sets: args.sets,
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "bx_set_workout_exercises":
+      return store.bx.setWorkoutExercises({
+        workoutId: optStr(args, "workoutId"),
+        workoutDate: optStr(args, "workoutDate"),
+        replace: optBool(args, "replace"),
+        text: optStr(args, "text"),
+        exercises: args.exercises,
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
       });
     case "bx_update_workout_exercise":
       return store.bx.updateWorkoutExercise({
-        entryId: String(args.entryId ?? ""),
+        entryId: optStr(args, "entryId"),
+        workoutId: optStr(args, "workoutId"),
+        workoutDate: optStr(args, "workoutDate"),
+        targetExercise: optStr(args, "targetExercise"),
         exercise: optStr(args, "exercise"),
         setGroups: args.setGroups,
+        setsText: optStr(args, "setsText"),
         sets: args.sets,
         clearSets: optBool(args, "clearSets"),
         position: optNum(args, "position"),
@@ -718,7 +790,8 @@ async function dispatchTool(
       });
     case "bx_update_workout_type":
       return store.bx.updateWorkoutType({
-        workoutId: String(args.workoutId ?? ""),
+        workoutId: optStr(args, "workoutId"),
+        workoutDate: optStr(args, "workoutDate"),
         activityType: args.activityType === null ? null : optStr(args, "activityType"),
         requestId: optStr(args, "requestId"),
         client: optStr(args, "client")
@@ -827,6 +900,145 @@ async function dispatchTool(
         client: optStr(args, "client")
       });
 
+    // XYZ Reads
+    case "xyz_get_summary":
+      return store.xyz.getSummary();
+    case "xyz_list_books":
+      return store.xyz.listBooks({
+        status: optStr(args, "status"),
+        format: optStr(args, "format"),
+        tag: optStr(args, "tag"),
+        query: optStr(args, "query"),
+        hasHighlights: optBool(args, "hasHighlights"),
+        limit: optNum(args, "limit"),
+        offset: optNum(args, "offset")
+      });
+    case "xyz_get_book":
+      return store.xyz.getBook({
+        bookId: optStr(args, "bookId"),
+        title: optStr(args, "title"),
+        includeHighlights: optBool(args, "includeHighlights"),
+        includeBookmarks: optBool(args, "includeBookmarks"),
+        includeMarkdown: optBool(args, "includeMarkdown")
+      });
+    case "xyz_list_highlights":
+      return store.xyz.listHighlights({
+        bookId: optStr(args, "bookId"),
+        bookTitle: optStr(args, "bookTitle"),
+        color: optStr(args, "color"),
+        style: optStr(args, "style"),
+        tag: optStr(args, "tag"),
+        hasNote: optBool(args, "hasNote"),
+        from: optStr(args, "from"),
+        to: optStr(args, "to"),
+        query: optStr(args, "query"),
+        limit: optNum(args, "limit"),
+        offset: optNum(args, "offset")
+      });
+    case "xyz_list_bookmarks":
+      return store.xyz.listBookmarks({
+        bookId: optStr(args, "bookId"),
+        bookTitle: optStr(args, "bookTitle"),
+        query: optStr(args, "query"),
+        limit: optNum(args, "limit"),
+        offset: optNum(args, "offset")
+      });
+    case "xyz_list_tags":
+      return store.xyz.listTags({
+        query: optStr(args, "query")
+      });
+    case "xyz_list_recents":
+      return store.xyz.listRecents({
+        kind: optStr(args, "kind"),
+        query: optStr(args, "query"),
+        limit: optNum(args, "limit"),
+        offset: optNum(args, "offset")
+      });
+
+    // XYZ CRUD
+    case "xyz_update_book":
+      return store.xyz.updateBook({
+        bookId: optStr(args, "bookId"),
+        bookTitle: optStr(args, "bookTitle"),
+        status: optStr(args, "status"),
+        tags: optStrArr(args, "tags"),
+        addTags: optStrArr(args, "addTags"),
+        removeTags: optStrArr(args, "removeTags"),
+        title: optStr(args, "title"),
+        author: optStr(args, "author"),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "xyz_delete_book":
+      return store.xyz.deleteBook({
+        bookId: optStr(args, "bookId"),
+        bookTitle: optStr(args, "bookTitle"),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "xyz_create_highlight":
+      return store.xyz.createHighlight({
+        bookId: optStr(args, "bookId"),
+        bookTitle: optStr(args, "bookTitle"),
+        selectedText: String(args.selectedText ?? ""),
+        note: optStr(args, "note"),
+        color: optStr(args, "color"),
+        style: optStr(args, "style"),
+        tags: optStrArr(args, "tags"),
+        chapterIndex: optNum(args, "chapterIndex"),
+        chapterTitle: optStr(args, "chapterTitle"),
+        startOffset: optNum(args, "startOffset"),
+        endOffset: optNum(args, "endOffset"),
+        stableId: optStr(args, "stableId"),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "xyz_update_highlight":
+      return store.xyz.updateHighlight({
+        id: String(args.id ?? ""),
+        note: optStr(args, "note"),
+        clearNote: optBool(args, "clearNote"),
+        color: optStr(args, "color"),
+        style: optStr(args, "style"),
+        tags: optStrArr(args, "tags"),
+        selectedText: optStr(args, "selectedText"),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "xyz_delete_highlight":
+      return store.xyz.deleteHighlight({
+        id: String(args.id ?? ""),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "xyz_create_bookmark":
+      return store.xyz.createBookmark({
+        bookId: optStr(args, "bookId"),
+        bookTitle: optStr(args, "bookTitle"),
+        label: optStr(args, "label"),
+        snippet: optStr(args, "snippet"),
+        chapterIndex: optNum(args, "chapterIndex"),
+        chapterTitle: optStr(args, "chapterTitle"),
+        fraction: optNum(args, "fraction"),
+        stableId: optStr(args, "stableId"),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "xyz_update_bookmark":
+      return store.xyz.updateBookmark({
+        id: String(args.id ?? ""),
+        label: optStr(args, "label"),
+        snippet: optStr(args, "snippet"),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+    case "xyz_delete_bookmark":
+      return store.xyz.deleteBookmark({
+        id: String(args.id ?? ""),
+        requestId: optStr(args, "requestId"),
+        client: optStr(args, "client")
+      });
+
     default:
       throw new Error(`Unknown MCP tool: ${name}`);
   }
@@ -923,8 +1135,8 @@ async function handleSingleRpc(
 
     case "resources/templates/list":
       return rpcResult(id, {
-        resourceTemplates:
-          !scope.apps || scope.apps.has("csteix")
+        resourceTemplates: [
+          ...(!scope.apps || scope.apps.has("csteix")
             ? [
                 {
                   uriTemplate: "chaox://wuxu/{slug}",
@@ -933,7 +1145,18 @@ async function handleSingleRpc(
                   mimeType: "text/markdown"
                 }
               ]
-            : []
+            : []),
+          ...(!scope.apps || scope.apps.has("xyz")
+            ? [
+                {
+                  uriTemplate: "chaox://xyz/book/{bookId}",
+                  name: "XYZ Book & Document Notes",
+                  description: "Read an XYZ book or annotated Markdown document's highlights, thoughts, and bookmarks as Markdown",
+                  mimeType: "text/markdown"
+                }
+              ]
+            : [])
+        ]
       });
 
     case "resources/read": {
@@ -1029,6 +1252,38 @@ async function handleSingleRpc(
           return rpcError(id, -32602, error instanceof Error ? error.message : String(error));
         }
       }
+      if (uri.startsWith("chaox://xyz/book/")) {
+        if (scope.apps && !scope.apps.has("xyz")) {
+          return rpcError(
+            id,
+            -32602,
+            "Resource 'chaox://xyz/book/...' is excluded by this endpoint's 'apps' scope."
+          );
+        }
+        let bookId: string;
+        try {
+          bookId = decodeURIComponent(uri.slice("chaox://xyz/book/".length).trim());
+        } catch {
+          return rpcError(id, -32602, "Invalid percent-encoding in XYZ book resource URI.");
+        }
+        if (!bookId) {
+          return rpcError(id, -32602, "Missing XYZ bookId in resource URI.");
+        }
+        try {
+          const result = (await store.xyz.getBook({ bookId, includeMarkdown: true })) as {
+            notesMarkdown?: string;
+          };
+          return rpcResult(id, {
+            contents: [{ uri, mimeType: "text/markdown", text: result.notesMarkdown ?? "" }]
+          });
+        } catch (error) {
+          if (isInternalError(error)) {
+            console.error("[chaox-agent] Internal MCP resource error:", error);
+            return rpcError(id, -32603, "Internal server error");
+          }
+          return rpcError(id, -32602, error instanceof Error ? error.message : String(error));
+        }
+      }
       return rpcError(id, -32602, `Unknown resource URI: ${uri}`);
     }
 
@@ -1046,7 +1301,7 @@ async function handleSingleRpc(
           `Log this meal across SX and BX using chaox-agent:\n` +
           `1. Call chaox_get_briefing (or chaox_get_status + sx_get_catalog + bx_get_summary) to inspect permitted apps, timezones, and active meal project names.\n` +
           `2. Expense hint: amount=${promptArgs.amount ?? "infer"}, currency=${promptArgs.currency ?? "default"}. Pass the payment time to sx_record_expense and put dish/merchant details in 'note'.\n` +
-          `3. Meal hint: ${promptArgs.meal_description ?? "analyze photo ingredients and state estimated kcal transparently"}. Pass the eating time to bx_record_food. Verify payment and eating times independently. Keep order and message times separate.\n` +
+          `3. Meal hint: ${promptArgs.meal_description ?? "analyze photo ingredients and state estimated kcal transparently"}. Pass the eating time to bx_record_food with a concise one-line title in 'name' (max 2000 chars for dashboard glanceability) and place multimodal scene details, ingredient weights, order provenance, estimated calorie range (e.g. '区间 520-680 kcal'), and eating/timing notes in 'note' (max 4000 chars). Verify payment and eating times independently. Keep order and message times separate.\n` +
           `4. Ask for missing event times or defer the affected write. Use an ISO-8601 timestamp with offset for a known clock time, or 'date' plus a known 'hour' for an SX payment known to hour precision. Use a shared requestId prefix for related writes.\n` +
           `5. Report the time and known precision in Beijing time (Asia/Shanghai) for each queued write and label it pending. Check chaox_get_status with app and requestId for the device receipt, then read the synced record to confirm the stored time.`;
         return rpcResult(id, {
@@ -1088,9 +1343,9 @@ async function handleSingleRpc(
         const notesHint = typeof promptArgs.notes === "string" ? promptArgs.notes : "ask or inspect user workout notes";
         const text =
           `Log exercise/set annotations onto a BX workout:\n` +
-          `1. Call bx_list_workouts(${dateArg}) to find the target Apple Health workoutId.\n` +
+          `1. Call bx_list_workouts(${dateArg}) to find the target Apple Health workoutId (or target directly with workoutId='latest' / workoutDate='YYYY-MM-DD').\n` +
           `2. For each movement mentioned (${notesHint}), call bx_list_exercises(query=...) to resolve exact exercise key & equipment.\n` +
-          `3. Use bx_add_workout_exercise with grouped sets [{reps, sets, weightKg}] (or bx_update_workout_type if canChooseType=true).\n` +
+          `3. Use bx_set_workout_exercises (multiline 'text' or 'exercises' array with optional 'replace') for a full session batch, or bx_add_workout_exercise / bx_update_workout_exercise with 'setsText' shorthand (e.g. '60kg 8x3') or grouped sets [{reps, sets, weightKg}] (and bx_update_workout_type if canChooseType=true).\n` +
           `4. Never try to modify HealthKit start/end/duration/HR frames.`;
         return rpcResult(id, {
           description: "Annotate BX Apple Health workout with exercises & sets",

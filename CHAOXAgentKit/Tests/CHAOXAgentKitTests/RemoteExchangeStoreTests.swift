@@ -878,7 +878,8 @@ struct RemoteExchangeStoreTests {
         #expect(serverState.observedStatusQueries.last == "limit=50")
         #expect(loaded.pendingInboxCount == 3)
         #expect(loaded.recentReceipts.count == 55)
-        #expect(loaded.attentionReceiptCount == 1)
+        // req-2 (failed) and req-8 (rejected) are both counted across the full list until acknowledged.
+        #expect(loaded.attentionReceiptCount == 2)
         #expect(loaded.hasAttentionIssue)
 
         // Explicit limits are clamped to 1...50.
@@ -891,7 +892,7 @@ struct RemoteExchangeStoreTests {
         #expect(cachedAfterLoad.pendingInboxCount == 3)
         #expect(cachedAfterLoad.recentReceipts.count == 50)
         #expect(cachedAfterLoad.recentReceipts.map(\.requestId) == (1 ... 50).map { "req-\($0)" })
-        #expect(cachedAfterLoad.attentionReceiptCount == 1)
+        #expect(cachedAfterLoad.attentionReceiptCount == 2)
         #expect(cachedAfterLoad.hasAttentionIssue)
 
         // Even if raw defaults hold more than 50 receipts, cachedStatus caps reads at 50.
@@ -938,11 +939,18 @@ struct RemoteExchangeStoreTests {
         #expect(cachedAfterInbox.recentReceipts.first?.requestId == "new-2")
         #expect(cachedAfterInbox.recentReceipts.dropFirst().first?.requestId == "new-1")
         #expect(cachedAfterInbox.recentReceipts.last?.requestId == "req-48")
-        // First 6 are: new-2 (rejected), new-1 (applied), req-1 (applied), req-2 (failed), req-3, req-4
-        #expect(cachedAfterInbox.attentionReceiptCount == 2)
+        // Full list has new-2 (rejected), req-2 (failed), and req-8 (rejected).
+        #expect(cachedAfterInbox.attentionReceiptCount == 3)
         #expect(cachedAfterInbox.hasAttentionIssue)
 
-        // Empty inbox run still clears pendingInboxCount without dropping cached receipts.
+        // Acknowledging clears existing attention counts while preserving receipt rows; a newer failure re-triggers it.
+        await store.acknowledgeAttentionReceipts()
+        let acknowledged = await store.cachedStatus()
+        #expect(acknowledged.attentionReceiptCount == 0)
+        #expect(!acknowledged.hasAttentionIssue)
+        #expect(acknowledged.recentReceipts.count == 50)
+
+        // Empty inbox run still clears pendingInboxCount without dropping cached receipts or resetting acknowledgement.
         serverState.envelopes = []
         _ = try await store.processInbox { _ in
             Issue.record("No envelopes expected")
@@ -951,11 +959,13 @@ struct RemoteExchangeStoreTests {
         let cachedAfterEmptyInbox = await store.cachedStatus()
         #expect(cachedAfterEmptyInbox.pendingInboxCount == 0)
         #expect(cachedAfterEmptyInbox.recentReceipts.count == 50)
+        #expect(cachedAfterEmptyInbox.attentionReceiptCount == 0)
 
-        // Clearing configuration wipes cached pending count and receipt keys.
+        // Clearing configuration wipes cached pending count, receipts, and acknowledgement timestamp.
         await store.clearRemoteConfiguration()
         #expect(defaults.object(forKey: "chaox.agent.sx.pendingInboxCount") == nil)
         #expect(defaults.object(forKey: "chaox.agent.sx.recentReceipts") == nil)
+        #expect(defaults.object(forKey: "chaox.agent.sx.attentionAcknowledgedAt") == nil)
         let cleared = await store.cachedStatus()
         #expect(cleared.pendingInboxCount == 0)
         #expect(cleared.recentReceipts.isEmpty)
@@ -1344,6 +1354,54 @@ struct RemoteExchangeStoreTests {
         let roundTrippedArticleData = try AgentJSONCoding.encoder.encode(withCouplets)
         let roundTrippedArticle = try AgentJSONCoding.decoder.decode(AgentWuxuArticleDTO.self, from: roundTrippedArticleData)
         #expect(roundTrippedArticle == withCouplets)
+    }
+
+    @Test("BX batch workout exercise operations require workouts update permission")
+    func bxBatchWorkoutOperationsRequireUpdatePermission() {
+        let readOnlyPolicy = AgentPermissionPolicy.preset(for: .readOnly, app: .bx, consentAcknowledged: true)
+        let appendOnlyPolicy = AgentPermissionPolicy.preset(for: .appendOnly, app: .bx, consentAcknowledged: true)
+        let readWritePolicy = AgentPermissionPolicy.preset(for: .readWrite, app: .bx, consentAcknowledged: true)
+        var noWorkoutsPolicy = readWritePolicy
+        noWorkoutsPolicy.allowedDomains = ["food", "skin", "toilet"]
+
+        for op in ["set_workout_exercises", "record_workout_exercises"] {
+            #expect(!AgentPermissionTier.readOnly.allows(operation: op))
+            #expect(!AgentPermissionTier.appendOnly.allows(operation: op))
+            #expect(AgentPermissionTier.readWrite.allows(operation: op))
+            #expect(!readOnlyPolicy.allows(operation: op, app: .bx))
+            #expect(!appendOnlyPolicy.allows(operation: op, app: .bx))
+            #expect(readWritePolicy.allows(operation: op, app: .bx))
+            #expect(!noWorkoutsPolicy.allows(operation: op, app: .bx))
+        }
+    }
+
+    @Test("XYZ default domains and policy rules enforce books, highlights, bookmarks, and read-only recents")
+    func xyzPolicyRules() {
+        #expect(AgentAppID.xyz.defaultDomains == ["books", "highlights", "bookmarks", "recents"])
+        #expect(AgentSetupGuide.prompt(for: .xyz).contains("XYZ"))
+
+        let readOnly = AgentPermissionPolicy.preset(for: .readOnly, app: .xyz)
+        let appendOnly = AgentPermissionPolicy.preset(for: .appendOnly, app: .xyz)
+        let readWrite = AgentPermissionPolicy.preset(for: .readWrite, app: .xyz)
+        var fullDelete = readWrite
+        fullDelete.allowDelete = true
+
+        #expect(!readOnly.allows(operation: "create_highlight", app: .xyz))
+        #expect(appendOnly.allows(operation: "create_highlight", app: .xyz))
+        #expect(appendOnly.allows(operation: "create_bookmark", app: .xyz))
+        #expect(!appendOnly.allows(operation: "update_book", app: .xyz))
+        #expect(!appendOnly.allows(operation: "update_highlight", app: .xyz))
+
+        #expect(readWrite.allows(operation: "update_book", app: .xyz))
+        #expect(readWrite.allows(operation: "update_highlight", app: .xyz))
+        #expect(readWrite.allows(operation: "update_bookmark", app: .xyz))
+        #expect(!readWrite.allows(operation: "delete_highlight", app: .xyz))
+        #expect(!readWrite.allows(operation: "delete_book", app: .xyz))
+
+        #expect(fullDelete.allows(operation: "delete_book", app: .xyz))
+        #expect(fullDelete.allows(operation: "delete_highlight", app: .xyz))
+        #expect(fullDelete.allows(operation: "delete_bookmark", app: .xyz))
+        #expect(!fullDelete.allows(operation: "create_recent", app: .xyz))
     }
 
     private static func makeSampleReceipts(count: Int) -> [AgentReceipt] {

@@ -576,8 +576,9 @@ test("exposes chaox://wuxu/{slug} MCP resource template, enforces read policy, a
     body: { jsonrpc: "2.0", id: 500, method: "resources/templates/list" }
   });
   const templates = (tplRes.data.result as { resourceTemplates: Array<{ uriTemplate: string }> }).resourceTemplates;
-  assert.equal(templates.length, 1);
-  assert.equal(templates[0].uriTemplate, "chaox://wuxu/{slug}");
+  assert.equal(templates.length, 2);
+  assert.ok(templates.some((t) => t.uriTemplate === "chaox://wuxu/{slug}"));
+  assert.ok(templates.some((t) => t.uriTemplate === "chaox://xyz/book/{bookId}"));
 
   await callJson(env, "/mcp", {
     method: "POST",

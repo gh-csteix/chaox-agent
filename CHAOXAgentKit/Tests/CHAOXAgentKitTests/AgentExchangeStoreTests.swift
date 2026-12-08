@@ -393,8 +393,9 @@ struct AgentExchangeStoreTests {
         #expect(pastedMCPJSONIntoMCPField.didUpdateMCPToken)
     }
 
-    @Test("AgentExchangeStatus computes attentionReceiptCount over first 6 receipts and hasAttentionIssue")
+    @Test("AgentExchangeStatus computes attentionReceiptCount across full list filtered by attentionAcknowledgedAt")
     func computesAttentionReceiptCountAndIssue() {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
         let statusWithErrorOnly = AgentExchangeStatus(
             isConfigured: true,
             lastError: "Timed out"
@@ -402,36 +403,47 @@ struct AgentExchangeStoreTests {
         #expect(statusWithErrorOnly.attentionReceiptCount == 0)
         #expect(statusWithErrorOnly.hasAttentionIssue)
 
-        let statusWithEmptyError = AgentExchangeStatus(
+        // Receipts beyond index 6 still count until acknowledged.
+        let statusWithLateFailure = AgentExchangeStatus(
             isConfigured: true,
             recentReceipts: [
-                AgentReceipt(requestId: "1", app: .sx, operation: "op", status: .applied),
-                AgentReceipt(requestId: "2", app: .sx, operation: "op", status: .duplicate),
-                AgentReceipt(requestId: "3", app: .sx, operation: "op", status: .applied),
-                AgentReceipt(requestId: "4", app: .sx, operation: "op", status: .applied),
-                AgentReceipt(requestId: "5", app: .sx, operation: "op", status: .applied),
-                AgentReceipt(requestId: "6", app: .sx, operation: "op", status: .applied),
-                AgentReceipt(requestId: "7", app: .sx, operation: "op", status: .failed),
+                AgentReceipt(requestId: "1", app: .sx, operation: "op", status: .applied, processedAt: base.addingTimeInterval(60)),
+                AgentReceipt(requestId: "2", app: .sx, operation: "op", status: .duplicate, processedAt: base.addingTimeInterval(50)),
+                AgentReceipt(requestId: "3", app: .sx, operation: "op", status: .applied, processedAt: base.addingTimeInterval(40)),
+                AgentReceipt(requestId: "4", app: .sx, operation: "op", status: .applied, processedAt: base.addingTimeInterval(30)),
+                AgentReceipt(requestId: "5", app: .sx, operation: "op", status: .applied, processedAt: base.addingTimeInterval(20)),
+                AgentReceipt(requestId: "6", app: .sx, operation: "op", status: .applied, processedAt: base.addingTimeInterval(10)),
+                AgentReceipt(requestId: "7", app: .sx, operation: "op", status: .failed, processedAt: base),
             ],
             lastError: ""
         )
-        #expect(statusWithEmptyError.attentionReceiptCount == 0)
-        #expect(!statusWithEmptyError.hasAttentionIssue)
+        #expect(statusWithLateFailure.attentionReceiptCount == 1)
+        #expect(statusWithLateFailure.hasAttentionIssue)
+
+        var acknowledgedLate = statusWithLateFailure
+        acknowledgedLate.attentionAcknowledgedAt = base
+        #expect(acknowledgedLate.attentionReceiptCount == 0)
+        #expect(!acknowledgedLate.hasAttentionIssue)
 
         let statusWithMixedReceipts = AgentExchangeStatus(
             isConfigured: true,
             recentReceipts: [
-                AgentReceipt(requestId: "1", app: .sx, operation: "op", status: .rejected),
-                AgentReceipt(requestId: "2", app: .sx, operation: "op", status: .applied),
-                AgentReceipt(requestId: "3", app: .sx, operation: "op", status: .failed),
-                AgentReceipt(requestId: "4", app: .sx, operation: "op", status: .duplicate),
-                AgentReceipt(requestId: "5", app: .sx, operation: "op", status: .applied),
-                AgentReceipt(requestId: "6", app: .sx, operation: "op", status: .rejected),
-                AgentReceipt(requestId: "7", app: .sx, operation: "op", status: .failed),
+                AgentReceipt(requestId: "1", app: .sx, operation: "op", status: .rejected, processedAt: base.addingTimeInterval(70)),
+                AgentReceipt(requestId: "2", app: .sx, operation: "op", status: .applied, processedAt: base.addingTimeInterval(60)),
+                AgentReceipt(requestId: "3", app: .sx, operation: "op", status: .failed, processedAt: base.addingTimeInterval(50)),
+                AgentReceipt(requestId: "4", app: .sx, operation: "op", status: .duplicate, processedAt: base.addingTimeInterval(40)),
+                AgentReceipt(requestId: "5", app: .sx, operation: "op", status: .applied, processedAt: base.addingTimeInterval(30)),
+                AgentReceipt(requestId: "6", app: .sx, operation: "op", status: .rejected, processedAt: base.addingTimeInterval(20)),
+                AgentReceipt(requestId: "7", app: .sx, operation: "op", status: .failed, processedAt: base.addingTimeInterval(10)),
             ]
         )
-        #expect(statusWithMixedReceipts.attentionReceiptCount == 3)
+        #expect(statusWithMixedReceipts.attentionReceiptCount == 4)
         #expect(statusWithMixedReceipts.hasAttentionIssue)
+
+        var partiallyAcknowledged = statusWithMixedReceipts
+        partiallyAcknowledged.attentionAcknowledgedAt = base.addingTimeInterval(50)
+        #expect(partiallyAcknowledged.attentionReceiptCount == 1)
+        #expect(partiallyAcknowledged.hasAttentionIssue)
     }
 
     @Test("AgentSetupGuide renders localized prompts for SX, BX, and CSTEIX")

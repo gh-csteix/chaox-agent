@@ -54,6 +54,8 @@ public enum AgentSetupGuide {
             "BX (Body X)"
         case .csteix:
             "CSTEIX"
+        case .xyz:
+            "XYZ"
         case .gx:
             "GX"
         }

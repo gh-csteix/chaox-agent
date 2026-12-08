@@ -1,5 +1,6 @@
 const SET_GROUP_SCHEMA = {
   type: "array",
+  maxItems: 50,
   description: "Grouped sets (preferred): e.g. [{reps: 12, sets: 3, weightKg: 40}]",
   items: {
     type: "object",
@@ -82,12 +83,12 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "chaox_get_status",
     title: "CHAOX Exchange Status",
     description:
-      "Inspect connected CHAOX apps (sx/bx/csteix), user permission policies, uploaded dataset counts, pending server inbox counts, custom preferences flag, and recent or specific request receipts.",
+      "Inspect connected CHAOX apps (sx/bx/csteix/xyz), user permission policies, uploaded dataset counts, pending server inbox counts, custom preferences flag, and recent or specific request receipts.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        app: { type: "string", enum: ["sx", "bx", "csteix"], description: "Filter receipts by app" },
+        app: { type: "string", enum: ["sx", "bx", "csteix", "xyz"], description: "Filter receipts by app" },
         requestId: { type: "string", description: "Look up a specific queued or processed requestId" },
         receiptLimit: { type: "integer", minimum: 1, maximum: 50, description: "Max recent receipts (default 10)" }
       }
@@ -97,7 +98,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "chaox_get_briefing",
     title: "CHAOX Cross-App Daily Briefing",
     description:
-      "One-shot read across connected SX, BX, and CSTEIX apps respecting all permission policies and domain allowlists. Returns custom user preferences, today & month SX financial optimistic totals + compact project/tag catalog, BX daily nutrition/skin/toilet totals + latest sleep + workouts on date, and CSTEIX summary + latest Wuxu article.",
+      "One-shot read across connected SX, BX, CSTEIX, and XYZ apps respecting all permission policies and domain allowlists. Returns custom user preferences, today & month SX financial optimistic totals + compact project/tag catalog, BX daily nutrition/skin/toilet totals + latest sleep + workouts on date, CSTEIX summary + latest Wuxu article, and XYZ reading summary + active books + recent documents.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -105,7 +106,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         date: { type: "string", description: "Optional local calendar date YYYY-MM-DD (defaults to today in each app's timezone)" },
         apps: {
           type: "array",
-          items: { type: "string", enum: ["sx", "bx", "csteix"] },
+          items: { type: "string", enum: ["sx", "bx", "csteix", "xyz"] },
           description: "Optional subset of apps to include (defaults to all connected permitted apps)"
         }
       }
@@ -115,12 +116,12 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "chaox_list_pending",
     title: "List Pending Server Inbox",
     description:
-      "List all queued un-synced write/update/delete requests waiting in the server inbox across SX, BX, and CSTEIX, including requestId, op, payload, and resolvedLocalTime.",
+      "List all queued un-synced write/update/delete requests waiting in the server inbox across SX, BX, CSTEIX, and XYZ, including requestId, op, payload, and resolvedLocalTime.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        app: { type: "string", enum: ["sx", "bx", "csteix"], description: "Optional app filter" }
+        app: { type: "string", enum: ["sx", "bx", "csteix", "xyz"], description: "Optional app filter" }
       }
     }
   },
@@ -128,7 +129,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "chaox_cancel_pending",
     title: "Cancel Pending Inbox Request",
     description:
-      "Remove/cancel a queued un-synced request from the server inbox by requestId before iOS syncs it (checks app permission policy). Never alters already-synced records; if already synced, returns its receipt status and recordId.",
+      "Remove/cancel a queued un-synced request from the server inbox by requestId before iOS syncs it (checks app permission policy). Never alters already-synced records; if already synced, returns its receipt status and recordId. Acts as a low-level override for queued SX create_project entries and returns warnings + dependentPendingRequestIds if other pending requests still reference that project.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
@@ -195,7 +196,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "sx_list_projects",
     title: "List SX Projects",
     description:
-      "List Spending X projects (reusable spending/income buckets) with pricing, billing cycle, priceType, projectType, cashFlowSides, record counts, and whether each project is deletable (deletable is true only when expenseCount=0, incomeCount=0, and credentialLinkCount=0). Overlays pending inbox mutations.",
+      "List Spending X projects (reusable spending/income buckets) with pricing, billing cycle, priceType, projectType, cashFlowSides, record counts, and whether each project is deletable (deletable is true only when expenseCount=0, incomeCount=0, and credentialLinkCount=0). Overlays pending inbox mutations — including pending expenses, incomes, and credential links — into counts and deletable; for queued un-synced creates (id: -1), pass 'pendingRequestId' to sx_update_project/sx_delete_project (never pass id: -1).",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -249,7 +250,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "sx_list_incomes",
     title: "List SX Incomes",
     description:
-      "Read Spending X income records (sorted newest first, with full pending inbox overlay including pending reversals, excluding vault secrets). Also returns pre-pagination 'aggregates' (recordCount, totalsByCurrency gross/reversal/net/count, top 10 byProject & byTag).",
+      "Read Spending X income records (sorted newest first, with full pending inbox overlay including pending reversals, excluding vault secrets). Also returns pre-pagination 'aggregates' (recordCount, totalsByCurrency gross/reversal/net/count, top 10 byProject & byTag). For queued un-synced creates (id: -1), pass 'pendingRequestId' to sx_update_income/sx_delete_income (never pass id: -1).",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -276,7 +277,8 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "sx_list_tags",
     title: "List SX Tags",
-    description: "List Spending X tags with expense and income record usage counts (including pending inbox changes).",
+    description:
+      "List Spending X tags with expense and income record usage counts (including pending inbox changes with pendingRequestId; queued creates show id: -1).",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -289,7 +291,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "sx_list_slogans",
     title: "List SX Slogans",
     description:
-      "List Spending X dashboard/context slogans with language ('zh' or 'en'), pairId (shared by linked zh/en bilingual pairs), ruleType ('default', 'time_of_day', 'solar_term', 'date_specific', or 'holiday'), JSON ruleValue, ascending priority (lower integer takes precedence), and enabled state. Overlays pending inbox creates, updates, and pair deletes.",
+      "List Spending X dashboard/context slogans with language ('zh' or 'en'), pairId (shared by linked zh/en bilingual pairs), ruleType ('default', 'time_of_day', 'solar_term', 'date_specific', or 'holiday'), JSON ruleValue, ascending priority (lower integer takes precedence), and enabled state. Overlays pending inbox creates (id: -1 with pendingRequestId), updates, and pair deletes.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -330,9 +332,8 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
         credentialId: {
           type: "integer",
-          minimum: 1,
           description:
-            "Optional linked non-secret credential ID from sx_list_credentials (requires user opt-in to SX 'credentials' scope and must be actively linked to projectName). Omit to use server default resolution: auto-binds when the project has 1 linked credential, prompts for user selection when multiple exist, or leaves unbound when 0 exist. Never create a credential automatically."
+            "Optional synced positive credential ID (>= 1; never pass -1) from sx_list_credentials (requires user opt-in to SX 'credentials' scope and must be actively linked to projectName). Omit to use server default resolution: auto-binds when the project has 1 linked credential, prompts for user selection when multiple exist, or leaves unbound when 0 exist. Never create a credential automatically."
         },
         skipCredential: {
           type: "boolean",
@@ -387,7 +388,11 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "integer", minimum: 1, description: "Committed expense record ID from sx_list_expenses (provide id or pendingRequestId)" },
+        id: {
+          type: "integer",
+          description:
+            "Committed positive expense record ID (>= 1; never pass -1) from sx_list_expenses (provide either id or pendingRequestId, not both)"
+        },
         pendingRequestId: {
           type: "string",
           description: "For un-synced queued creates (id: -1), pass pendingRequestId from sx_list_expenses/chaox_list_pending to edit in-place"
@@ -400,8 +405,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
         credentialId: {
           type: "integer",
-          minimum: 1,
-          description: "Attach or change linked credential ID (requires 'credentials' scope)"
+          description: "Attach or change synced positive credential ID (>= 1; never pass -1; requires 'credentials' scope)"
         },
         clearCredential: { type: "boolean", description: "Set true to detach existing credential from this expense" },
         currency: {
@@ -440,7 +444,11 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "integer", minimum: 1, description: "Committed expense ID from sx_list_expenses (provide id or pendingRequestId)" },
+        id: {
+          type: "integer",
+          description:
+            "Committed positive expense ID (>= 1; never pass -1) from sx_list_expenses (provide either id or pendingRequestId, not both)"
+        },
         pendingRequestId: { type: "string", description: "Cancel a queued un-synced create by pendingRequestId (or delete synced target)" },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
@@ -456,7 +464,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["paymentId", "amount"],
       properties: {
-        paymentId: { type: "integer", minimum: 1, description: "Parent expense ID from sx_list_expenses" },
+        paymentId: {
+          type: "integer",
+          description: "Synced positive parent expense ID (>= 1; never pass -1) from sx_list_expenses"
+        },
         amount: { type: "number", exclusiveMinimum: 0, description: "Refund amount strictly > 0 in the parent expense's currency" },
         note: { type: "string", description: "Optional refund memo/reason" },
         date: { type: "string", description: "Optional refund date/time (ISO-8601, 'YYYY-MM-DD-HH', or 'YYYY-MM-DD' local)" },
@@ -473,7 +484,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Refund ID from expense.refunds[].id in sx_list_expenses" },
+        id: {
+          type: "integer",
+          description: "Synced positive refund ID (>= 1; never pass -1) from expense.refunds[].id in sx_list_expenses"
+        },
         amount: { type: "number", exclusiveMinimum: 0, description: "New positive refund amount" },
         note: { type: "string", description: "Replacement refund memo (pass '' to clear)" },
         date: { type: "string", description: "New refund date/time (ISO-8601 or 'YYYY-MM-DD' local)" },
@@ -491,7 +505,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Refund ID from expense.refunds[].id" },
+        id: {
+          type: "integer",
+          description: "Synced positive refund ID (>= 1; never pass -1) from expense.refunds[].id"
+        },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -514,9 +531,8 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
         credentialId: {
           type: "integer",
-          minimum: 1,
           description:
-            "Optional linked credential ID from sx_list_credentials (requires SX 'credentials' scope opt-in and must be actively linked to projectName). Omit to use server default resolution: auto-binds when 1 linked credential exists, prompts for user selection when multiple exist, or leaves unbound when 0 exist. Never create a credential automatically."
+            "Optional synced positive credential ID (>= 1; never pass -1) from sx_list_credentials (requires SX 'credentials' scope opt-in and must be actively linked to projectName). Omit to use server default resolution: auto-binds when 1 linked credential exists, prompts for user selection when multiple exist, or leaves unbound when 0 exist. Never create a credential automatically."
         },
         skipCredential: {
           type: "boolean",
@@ -550,11 +566,18 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "integer", minimum: 1, description: "Income record ID from sx_list_incomes (provide id or pendingRequestId)" },
+        id: {
+          type: "integer",
+          description:
+            "Synced positive income record ID (>= 1; never pass -1) from sx_list_incomes (provide either id or pendingRequestId, not both)"
+        },
         pendingRequestId: { type: "string", description: "Pending requestId for an un-synced queued income create (id: -1)" },
         amount: { type: "number", exclusiveMinimum: 0, description: "New positive gross income amount" },
         projectName: { type: "string", description: "Move income to another existing project supporting income" },
-        credentialId: { type: "integer", minimum: 1, description: "Attach/change credential ID (requires 'credentials' scope)" },
+        credentialId: {
+          type: "integer",
+          description: "Attach/change synced positive credential ID (>= 1; never pass -1; requires 'credentials' scope)"
+        },
         clearCredential: { type: "boolean", description: "Set true to detach existing credential from this income" },
         currency: { type: "string", description: "New 3-letter ISO-4217 currency code" },
         tags: {
@@ -578,7 +601,11 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
-        id: { type: "integer", minimum: 1, description: "Income record ID from sx_list_incomes (provide id or pendingRequestId)" },
+        id: {
+          type: "integer",
+          description:
+            "Synced positive income record ID (>= 1; never pass -1) from sx_list_incomes (provide either id or pendingRequestId, not both)"
+        },
         pendingRequestId: { type: "string", description: "Pending requestId to cancel an un-synced queued income create" },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
@@ -593,7 +620,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["incomeId", "amount"],
       properties: {
-        incomeId: { type: "integer", minimum: 1, description: "Parent income ID from sx_list_incomes" },
+        incomeId: {
+          type: "integer",
+          description: "Synced positive parent income ID (>= 1; never pass -1) from sx_list_incomes"
+        },
         amount: { type: "number", exclusiveMinimum: 0, description: "Positive reversal amount in parent income's currency" },
         note: { type: "string", description: "Optional reversal memo" },
         date: { type: "string", description: "Optional reversal date (ISO-8601 or 'YYYY-MM-DD' local)" },
@@ -610,7 +640,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Reversal ID from income.reversals[].id" },
+        id: {
+          type: "integer",
+          description: "Synced positive reversal ID (>= 1; never pass -1) from income.reversals[].id"
+        },
         amount: { type: "number", exclusiveMinimum: 0, description: "New positive reversal amount" },
         note: { type: "string", description: "Replacement reversal memo" },
         date: { type: "string", description: "New reversal date (ISO-8601 or 'YYYY-MM-DD' local)" },
@@ -628,7 +661,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Reversal ID from income.reversals[].id" },
+        id: {
+          type: "integer",
+          description: "Synced positive reversal ID (>= 1; never pass -1) from income.reversals[].id"
+        },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -679,12 +715,21 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "sx_update_project",
     title: "Update SX Project",
-    description: "Update an existing Spending X project by ID (omitted fields remain unchanged).",
+    description:
+      "Update an existing Spending X project by synced positive 'id' (>= 1) OR patch a queued un-synced project create (id: -1) in-place by 'pendingRequestId' from sx_list_projects/chaox_list_pending (transparently targets the synced id if it synced concurrently). Renaming a queued project create automatically cascades projectName onto dependent queued requests and returns cascadedPendingRequestIds. Omitted fields remain unchanged; never pass id: -1.",
     inputSchema: {
       type: "object",
-      required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Project ID from sx_list_projects" },
+        id: {
+          type: "integer",
+          description:
+            "Committed positive project ID (>= 1; never pass -1) from sx_list_projects (provide either id or pendingRequestId, not both)"
+        },
+        pendingRequestId: {
+          type: "string",
+          description:
+            "For un-synced queued creates (id: -1), pass pendingRequestId from sx_list_projects/chaox_list_pending to edit in-place"
+        },
         name: { type: "string", description: "New unique project name" },
         price: { type: "number", minimum: 0, description: "New listed price >= 0" },
         currency: { type: "string", description: "New default 3-letter ISO-4217 currency code" },
@@ -714,13 +759,21 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "sx_delete_project",
     title: "Delete SX Project (Trash)",
     description:
-      "Move an empty Spending X project (0 expenses, 0 income records, 0 credential links) to 30-day Trash.",
+      "Move an empty Spending X project (0 expenses, 0 income records, 0 credential links — including pending inbox references) to 30-day Trash by synced positive 'id' (>= 1), OR cancel a queued un-synced project create (id: -1) by 'pendingRequestId' when no other pending requests reference it. Never pass id: -1.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
-      required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Project ID from sx_list_projects" },
+        id: {
+          type: "integer",
+          description:
+            "Committed positive project ID (>= 1; never pass -1) from sx_list_projects (provide either id or pendingRequestId, not both)"
+        },
+        pendingRequestId: {
+          type: "string",
+          description:
+            "Cancel a queued un-synced project create (id: -1) by pendingRequestId (or delete the synced project if it already synced)"
+        },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -748,7 +801,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id", "name"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Tag ID from sx_list_tags" },
+        id: {
+          type: "integer",
+          description: "Synced positive tag ID (>= 1; never pass -1) from sx_list_tags"
+        },
         name: { type: "string", minLength: 1, description: "New tag name" },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
@@ -764,7 +820,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Tag ID from sx_list_tags" },
+        id: {
+          type: "integer",
+          description: "Synced positive tag ID (>= 1; never pass -1) from sx_list_tags"
+        },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -831,7 +890,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Slogan ID from sx_list_slogans" },
+        id: {
+          type: "integer",
+          description: "Synced positive slogan ID (>= 1; never pass -1) from sx_list_slogans"
+        },
         text: { type: "string", description: "Replacement display copy for the target slogan row" },
         textZh: {
           type: "string",
@@ -883,7 +945,10 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Slogan ID from sx_list_slogans" },
+        id: {
+          type: "integer",
+          description: "Synced positive slogan ID (>= 1; never pass -1) from sx_list_slogans"
+        },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -893,14 +958,29 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "sx_list_credentials",
     title: "List SX Credentials (Non-Secret Metadata & Links)",
     description:
-      "List Spending X non-secret credential metadata (id, username, website, type, issuer) and project link/renewal schedules when 'credentials' scope is enabled. Never returns passwords, TOTP secrets, recovery codes, or private notes.",
+      "List Spending X non-secret credential metadata (id, username, website, additionalWebsites, type, issuer, category, email, phone, isPinned, expiresAt, updatedAt, plus boolean presence flags hasPassword/hasTotp/hasCustomFields) and project link/renewal schedules (with computed status, effectiveNextRenewalDate, projectType, isExpiringSoon) when 'credentials' scope is enabled. For queued un-synced creates (id: -1), pass 'pendingRequestId' to sx_update_credential/sx_delete_credential (never pass id: -1). Never returns passwords, TOTP secrets, recovery codes, customFields, or private notes.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        query: { type: "string", description: "Case-insensitive substring search across username, website, type, and issuer" },
-        type: { type: "string", description: "Exact case-insensitive credential type filter (e.g. 'Login')" },
-        projectId: { type: "integer", minimum: 1, description: "Filter to credentials linked to this projectId" },
+        query: {
+          type: "string",
+          description:
+            "Case-insensitive substring search across username, website, additionalWebsites, type, issuer, category, email, phone, and linked project names"
+        },
+        type: { type: "string", description: "Exact case-insensitive credential type label filter (e.g. 'Login')" },
+        category: {
+          type: "string",
+          enum: ["login", "apiKey", "license", "server", "card", "other"],
+          description: "Filter by structured credential category"
+        },
+        pinned: { type: "boolean", description: "Filter by pinned status (true = pinned only, false = unpinned only)" },
+        expiringOnly: {
+          type: "boolean",
+          description: "When true, return only credentials with an upcoming expiry or renewal within 7 days (excludes already-expired items)"
+        },
+        unlinkedOnly: { type: "boolean", description: "When true, return only credentials with 0 linked projects" },
+        projectId: { type: "integer", description: "Filter to credentials linked to this projectId" },
         limit: { type: "integer", minimum: 1, maximum: 200, description: "Max items to return (default 50, max 200)" },
         offset: { type: "integer", minimum: 0, description: "Zero-based pagination offset (default 0)" }
       }
@@ -910,24 +990,45 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "sx_create_credential",
     title: "Create SX Credential Metadata",
     description:
-      "Create a non-secret Spending X credential entry (and optionally link it to a project). Does not set passwords, TOTP, recovery codes, or private notes. Only create a credential when the user explicitly asks to add one — never auto-create credentials while recording expenses or incomes.",
+      "Create a non-secret Spending X credential entry (and optionally link it to a project). Does not accept or set passwords, TOTP secrets, recovery codes, customFields, or private notes (those stay strictly local to Credential Vault). Only create a credential when the user explicitly asks to add one — never auto-create credentials while recording expenses or incomes.",
     inputSchema: {
       type: "object",
       required: ["username"],
       properties: {
         username: { type: "string", minLength: 1, description: "Account login/email/identifier displayed on credential chips" },
-        website: { type: "string", description: "Optional service domain or URL (e.g. 'spaceship.com')" },
-        type: { type: "string", description: "Optional credential category label (e.g. 'Login', 'Card', 'API Key')" },
-        issuer: { type: "string", description: "Optional provider or issuer name" },
-        projectId: { type: "integer", minimum: 1, description: "Optional existing project ID to link (provide projectId or projectName, not both)" },
+        website: { type: "string", description: "Optional primary service domain or URL (e.g. 'spaceship.com')" },
+        type: { type: "string", description: "Optional free-form credential type label (e.g. 'Login', 'Card', 'API Key')" },
+        issuer: { type: "string", description: "Optional provider or service/issuer name" },
+        category: {
+          type: "string",
+          enum: ["login", "apiKey", "license", "server", "card", "other"],
+          description: "Structured credential category (default 'login')"
+        },
+        email: { type: "string", description: "Optional bound or recovery email address" },
+        phone: { type: "string", description: "Optional bound phone number" },
+        additionalWebsites: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional additional URLs/domains (consoles, API endpoints, backup domains)"
+        },
+        isPinned: { type: "boolean", description: "Pin credential to the top of DataHub and Credential Pool (default false)" },
+        expiresAt: {
+          type: "string",
+          description: "Optional standalone expiration date belonging to the credential itself (ISO-8601 or 'YYYY-MM-DD' local)"
+        },
+        projectId: {
+          type: "integer",
+          description:
+            "Optional synced positive project ID (>= 1; never pass -1) to link (provide projectId or projectName, not both; use projectName for queued unsynced projects)"
+        },
         projectName: {
           type: "string",
           description: "Optional project name to link (works even when the project was just queued in the same sync batch)"
         },
-        isAutoRenew: { type: "boolean", description: "Enable auto-renewal tracking on the project-credential link" },
+        isAutoRenew: { type: "boolean", description: "Enable auto-renewal tracking on the project-credential link (mutually exclusive with endDate)" },
         startDate: { type: "string", description: "Link start/subscription start date (ISO-8601 or 'YYYY-MM-DD' local)" },
         hasStartDate: { type: "boolean", description: "Explicitly show start date (auto-enabled when startDate or isAutoRenew is true)" },
-        endDate: { type: "string", description: "Optional expiration/end date (ISO-8601 or 'YYYY-MM-DD' local)" },
+        endDate: { type: "string", description: "Optional expiration/end date (ISO-8601 or 'YYYY-MM-DD' local; sets isAutoRenew=false)" },
         nextRenewalDate: { type: "string", description: "Optional next renewal date (ISO-8601 or 'YYYY-MM-DD' local)" },
         renewalHour: {
           type: "integer",
@@ -951,16 +1052,42 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "sx_update_credential",
     title: "Update SX Credential Metadata",
     description:
-      "Update non-secret credential fields (username, website, type, issuer) without touching Vault-encrypted secrets.",
+      "Update non-secret credential fields (username, website, type, issuer, category, email, phone, additionalWebsites, isPinned, expiresAt/clearExpiresAt) by synced positive 'id' (>= 1) OR patch a queued un-synced credential create (id: -1) in-place by 'pendingRequestId' from sx_list_credentials/chaox_list_pending (transparently targets the synced id if it synced concurrently). Never pass id: -1, and never sends or modifies Vault-encrypted secrets (passwords, TOTP, recovery codes, customFields, notes).",
     inputSchema: {
       type: "object",
-      required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Credential ID from sx_list_credentials" },
+        id: {
+          type: "integer",
+          description:
+            "Committed positive credential ID (>= 1; never pass -1) from sx_list_credentials (provide either id or pendingRequestId, not both)"
+        },
+        pendingRequestId: {
+          type: "string",
+          description:
+            "For un-synced queued creates (id: -1), pass pendingRequestId from sx_list_credentials/chaox_list_pending to edit in-place"
+        },
         username: { type: "string", description: "Replacement account/login identifier" },
-        website: { type: "string", description: "Replacement website/URL" },
-        type: { type: "string", description: "Replacement credential category label" },
+        website: { type: "string", description: "Replacement primary website/URL" },
+        type: { type: "string", description: "Replacement free-form credential type label" },
         issuer: { type: "string", description: "Replacement provider/issuer name" },
+        category: {
+          type: "string",
+          enum: ["login", "apiKey", "license", "server", "card", "other"],
+          description: "Replacement structured credential category"
+        },
+        email: { type: "string", description: "Replacement bound/recovery email (pass '' to clear)" },
+        phone: { type: "string", description: "Replacement bound phone number (pass '' to clear)" },
+        additionalWebsites: {
+          type: "array",
+          items: { type: "string" },
+          description: "Replacement list of additional URLs/domains (pass [] to clear)"
+        },
+        isPinned: { type: "boolean", description: "Pin or unpin credential" },
+        expiresAt: {
+          type: "string",
+          description: "Replacement standalone credential expiration date (ISO-8601 or 'YYYY-MM-DD' local)"
+        },
+        clearExpiresAt: { type: "boolean", description: "Set true to remove standalone expiresAt" },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -969,13 +1096,22 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "sx_delete_credential",
     title: "Delete SX Credential (Trash)",
-    description: "Move an SX credential to 30-day Trash by ID.",
+    description:
+      "Move a committed SX credential to 30-day Trash by synced positive 'id' (>= 1), OR cancel a queued un-synced credential create (id: -1) directly by 'pendingRequestId' from sx_list_credentials/chaox_list_pending. Never pass id: -1.",
     annotations: { destructiveHint: true },
     inputSchema: {
       type: "object",
-      required: ["id"],
       properties: {
-        id: { type: "integer", minimum: 1, description: "Credential ID from sx_list_credentials" },
+        id: {
+          type: "integer",
+          description:
+            "Committed positive credential ID (>= 1; never pass -1) from sx_list_credentials (provide either id or pendingRequestId, not both)"
+        },
+        pendingRequestId: {
+          type: "string",
+          description:
+            "Cancel a queued un-synced credential create (id: -1) by pendingRequestId (or delete the synced credential if it already synced)"
+        },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -984,13 +1120,20 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "sx_link_credential",
     title: "Link SX Credential to Project",
-    description: "Link an existing credential to an SX project with optional start/end/renewal dates.",
+    description:
+      "Link an existing synced credential to an existing synced SX project with optional start/end/renewal dates (requires positive synced IDs >= 1; never pass -1).",
     inputSchema: {
       type: "object",
       required: ["credentialId", "projectId"],
       properties: {
-        credentialId: { type: "integer", minimum: 1, description: "Credential ID from sx_list_credentials" },
-        projectId: { type: "integer", minimum: 1, description: "Project ID from sx_list_projects" },
+        credentialId: {
+          type: "integer",
+          description: "Synced positive credential ID (>= 1; never pass -1) from sx_list_credentials"
+        },
+        projectId: {
+          type: "integer",
+          description: "Synced positive project ID (>= 1; never pass -1) from sx_list_projects"
+        },
         isAutoRenew: { type: "boolean", description: "Enable auto-renewal tracking on this link" },
         startDate: { type: "string", description: "Link start date (ISO-8601 or 'YYYY-MM-DD' local)" },
         hasStartDate: { type: "boolean", description: "Whether startDate is active" },
@@ -1022,8 +1165,14 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["credentialId", "projectId"],
       properties: {
-        credentialId: { type: "integer", minimum: 1, description: "Linked credential ID" },
-        projectId: { type: "integer", minimum: 1, description: "Linked project ID" },
+        credentialId: {
+          type: "integer",
+          description: "Synced positive linked credential ID (>= 1; never pass -1)"
+        },
+        projectId: {
+          type: "integer",
+          description: "Synced positive linked project ID (>= 1; never pass -1)"
+        },
         isAutoRenew: { type: "boolean", description: "Enable or pause auto-renewal on this link" },
         startDate: { type: "string", description: "New start date (ISO-8601 or 'YYYY-MM-DD' local)" },
         hasStartDate: { type: "boolean", description: "Whether startDate is shown" },
@@ -1058,8 +1207,14 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: "object",
       required: ["credentialId", "projectId"],
       properties: {
-        credentialId: { type: "integer", minimum: 1, description: "Linked credential ID" },
-        projectId: { type: "integer", minimum: 1, description: "Linked project ID" },
+        credentialId: {
+          type: "integer",
+          description: "Synced positive linked credential ID (>= 1; never pass -1)"
+        },
+        projectId: {
+          type: "integer",
+          description: "Synced positive linked project ID (>= 1; never pass -1)"
+        },
         requestId: { type: "string", description: "Optional idempotency key" },
         client: { type: "string", description: "Optional calling AI assistant identifier" }
       }
@@ -1071,7 +1226,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "bx_get_summary",
     title: "BX Body Summary",
     description:
-      "Read Body X (BX) 7-day rolling summary and catalog hints with optimistic overlay. Never includes skin lesion photos.",
+      "Read Body X (BX) 7-day rolling summary and catalog hints with optimistic overlay. Meal items surface glanceable 'headline' alongside full 'name' and optional 'note'. Never includes skin lesion photos.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -1135,7 +1290,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "bx_list_food",
     title: "List BX Food Entries",
     description:
-      "Read Body X food/meal entries with optimistic inbox overlay and pre-pagination 'aggregates' (recordCount, totalCalories, unknownCaloriesCount, byMealType, byDate).",
+      "Read Body X food/meal entries with distilled dashboard 'headline' and optional 'note', optimistic inbox overlay, and pre-pagination 'aggregates' (recordCount, totalCalories, unknownCaloriesCount, byMealType, byDate).",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -1143,7 +1298,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         from: { type: "string", description: "Inclusive local start date YYYY-MM-DD or ISO-8601" },
         to: { type: "string", description: "Inclusive local end date YYYY-MM-DD or ISO-8601" },
         mealType: { type: "string", enum: ["breakfast", "lunch", "dinner", "snack"] },
-        query: { type: "string", description: "Substring search on meal name" },
+        query: { type: "string", description: "Substring search across meal name, headline, and note" },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 }
       }
@@ -1153,7 +1308,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "bx_list_skin",
     title: "List BX Medication & Skincare",
     description:
-      "Read Body X skincare and topical medication logs (sunscreen, moisturizer, bodyLotion, medicine, other).",
+      "Read Body X skincare and topical medication logs (sunscreen, moisturizer, bodyLotion, medicine, other) with distilled 'headline' and optional 'note'.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -1161,7 +1316,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         from: { type: "string", description: "Inclusive local start date YYYY-MM-DD or ISO-8601" },
         to: { type: "string", description: "Inclusive local end date YYYY-MM-DD or ISO-8601" },
         product: { type: "string", enum: ["sunscreen", "moisturizer", "bodyLotion", "medicine", "other"] },
-        query: { type: "string", description: "Substring search on product/name" },
+        query: { type: "string", description: "Substring search across product, name, headline, and note" },
         limit: { type: "integer", minimum: 1, maximum: 200 },
         offset: { type: "integer", minimum: 0 }
       }
@@ -1190,12 +1345,23 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "bx_record_food",
     title: "Record BX Food",
-    description: "Queue a meal/food intake log for Body X. Ask for the eating time or defer the write when it is unknown.",
+    description:
+      "Queue a meal/food intake log for Body X. Keep a short one-line title in 'name' (max 2000 chars) for dashboard glanceability, and place multimodal scene recognition, ingredient weights, order provenance, calorie range (e.g. '区间 520-680 kcal'), and timing notes in optional 'note' (max 4000 chars). Ask for the eating time or defer the write when it is unknown.",
     inputSchema: {
       type: "object",
       required: ["name"],
       properties: {
-        name: { type: "string", minLength: 1, description: "Food or meal description" },
+        name: {
+          type: "string",
+          minLength: 1,
+          maxLength: 2000,
+          description: "Concise short meal title for one-line dashboard glanceability (max 2000 chars; put scene/weights/order/range details in 'note')"
+        },
+        note: {
+          type: "string",
+          maxLength: 4000,
+          description: "Optional detailed note (max 4000 chars): multimodal scene context, ingredient weights, order provenance, estimated calorie range (e.g. '区间 520-680 kcal'), and timing notes"
+        },
         mealType: { type: "string", enum: ["breakfast", "lunch", "dinner", "snack"], description: "Meal slot (inferred from recordedAt on device if omitted)" },
         calories: { type: "number", minimum: 0, description: "Estimated or exact kilocalories (>= 0, optional)" },
         recordedAt: {
@@ -1211,13 +1377,20 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "bx_update_food",
     title: "Update BX Food",
-    description: "Update a BX food entry by UUID or edit an un-synced queued entry in-place by 'pending:<requestId>'.",
+    description:
+      "Update a BX food entry by UUID or edit an un-synced queued entry in-place by 'pending:<requestId>'. Put concise title in 'name' (max 2000), details/weights/calorie range (e.g. '区间 520-680 kcal') in 'note' (max 4000), or pass clearNote=true.",
     inputSchema: {
       type: "object",
       required: ["id"],
       properties: {
         id: { type: "string", minLength: 1, description: "Food UUID or 'pending:<requestId>'" },
-        name: { type: "string" },
+        name: { type: "string", minLength: 1, maxLength: 2000, description: "Updated concise meal title (max 2000 chars)" },
+        note: {
+          type: "string",
+          maxLength: 4000,
+          description: "Updated detailed note (max 4000 chars): scene details, ingredient weights, order provenance, calorie range (e.g. '区间 520-680 kcal'), timing notes"
+        },
+        clearNote: { type: "boolean", description: "Set true to clear stored note text" },
         mealType: { type: "string", enum: ["breakfast", "lunch", "dinner", "snack"] },
         calories: { type: "number", minimum: 0 },
         clearCalories: { type: "boolean" },
@@ -1245,14 +1418,20 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "bx_record_skin",
     title: "Record BX Medication / Skincare",
-    description: "Queue a skincare or topical medicine application log for Body X.",
+    description:
+      "Queue a skincare or topical medicine application log for Body X. Put concise product title in 'name' (max 2000 chars) and multimodal scene/body-area/dosage/timing notes in optional 'note' (max 4000 chars).",
     inputSchema: {
       type: "object",
       required: ["product"],
       properties: {
         product: { type: "string", enum: ["sunscreen", "moisturizer", "bodyLotion", "medicine", "other"] },
-        name: { type: "string", description: "Optional product or medication name" },
-        brand: { type: "string", description: "Alias for name if no separate product label" },
+        name: { type: "string", maxLength: 2000, description: "Concise product or medication name for one-line overview (max 2000 chars)" },
+        brand: { type: "string", maxLength: 2000, description: "Alias for name if no separate product label (max 2000 chars)" },
+        note: {
+          type: "string",
+          maxLength: 4000,
+          description: "Optional detailed note (max 4000 chars): application zone, dosage, scene recognition, order provenance, or timing notes"
+        },
         recordedAt: {
           type: "string",
           description: "Application time. " + BX_EVENT_TIME_FORMATS + " Omitting it uses the device's current time."
@@ -1265,14 +1444,17 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "bx_update_skin",
     title: "Update BX Medication / Skincare",
-    description: "Update a BX skincare or medication log by UUID or 'pending:<requestId>'.",
+    description:
+      "Update a BX skincare or medication log by UUID or 'pending:<requestId>'. Supports updating 'name' (max 2000), 'note' (max 4000), or clearing note with clearNote=true.",
     inputSchema: {
       type: "object",
       required: ["id"],
       properties: {
         id: { type: "string", minLength: 1, description: "Skin entry UUID or 'pending:<requestId>'" },
         product: { type: "string", enum: ["sunscreen", "moisturizer", "bodyLotion", "medicine", "other"] },
-        name: { type: "string" },
+        name: { type: "string", maxLength: 2000, description: "Updated concise product name (max 2000 chars)" },
+        note: { type: "string", maxLength: 4000, description: "Updated detailed application/dosage/timing note (max 4000 chars)" },
+        clearNote: { type: "boolean", description: "Set true to clear stored note text" },
         recordedAt: { type: "string", description: "New application time. " + BX_EVENT_TIME_FORMATS + " Omit to keep the existing time." },
         requestId: { type: "string" },
         client: { type: "string" }
@@ -1304,7 +1486,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         kind: { type: "string", enum: ["bowel", "urination"], description: "Event kind (default: 'bowel')" },
         stoolType: { type: "integer", minimum: 1, maximum: 7, description: "Bristol stool scale 1..7 (required for bowel)" },
         bristol: { type: "integer", minimum: 1, maximum: 7, description: "Alias for stoolType" },
-        note: { type: "string" },
+        note: { type: "string", maxLength: 4000, description: "Optional timing/observation note (max 4000 chars)" },
         recordedAt: {
           type: "string",
           description: "Event time. " + BX_EVENT_TIME_FORMATS + " Omitting it uses the device's current time."
@@ -1326,7 +1508,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
         kind: { type: "string", enum: ["bowel", "urination"] },
         stoolType: { type: "integer", minimum: 1, maximum: 7 },
         bristol: { type: "integer", minimum: 1, maximum: 7 },
-        note: { type: "string" },
+        note: { type: "string", maxLength: 4000, description: "Updated observation note (max 4000 chars)" },
         recordedAt: { type: "string", description: "New event time. " + BX_EVENT_TIME_FORMATS + " Omit to keep the existing time." },
         requestId: { type: "string" },
         client: { type: "string" }
@@ -1352,36 +1534,79 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "bx_add_workout_exercise",
     title: "Add Exercise to BX Workout",
     description:
-      "Add an exercise (from BX's 212-exercise library with equipment) and its sets/reps/weights in kg to an existing Apple Health workout.",
+      "Add an exercise (from BX's 212-exercise library with equipment) and its sets/reps/weights in kg to an existing Apple Health workout. Target via 'workoutId' (UUID or 'latest') or 'workoutDate' ('YYYY-MM-DD'), and supply either 'setsText' shorthand (e.g. '60kg 8x3') or 'setGroups'.",
     inputSchema: {
       type: "object",
-      required: ["workoutId", "exercise"],
+      required: ["exercise"],
       properties: {
-        workoutId: { type: "string", minLength: 1 },
-        exercise: { type: "string", description: "Exercise key, zh/en title, alias, or UUID from bx_list_exercises" },
+        workoutId: { type: "string", minLength: 1, description: "Target workout UUID or 'latest' for most recent workout (provide workoutId or workoutDate)" },
+        workoutDate: { type: "string", description: "Target workout date 'YYYY-MM-DD' in BX timezone (used when workoutId is omitted or set to 'latest')" },
+        exercise: { type: "string", minLength: 1, maxLength: 2000, description: "Exercise key, zh/en title, alias, or UUID from bx_list_exercises" },
         setGroups: SET_GROUP_SCHEMA,
+        setsText: { type: "string", description: "Convenient sets shorthand such as '60kg 8x3', '40kg 15x2 45kg 10x1', or '12次3组'" },
         sets: RAW_SET_SCHEMA,
-        requestId: { type: "string" },
-        client: { type: "string" }
+        requestId: { type: "string", description: "Optional idempotency key" },
+        client: { type: "string", description: "Optional calling AI client identifier" }
+      }
+    }
+  },
+  {
+    name: "bx_set_workout_exercises",
+    title: "Batch Set BX Workout Exercises",
+    description:
+      "Write a whole workout session's exercises and sets onto an Apple Health workout in a single batch call ('set_workout_exercises'). Target via 'workoutId' (UUID or 'latest') or 'workoutDate' ('YYYY-MM-DD'), and pass either multiline 'text' or structured 'exercises' array with optional 'replace' (default false appends).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workoutId: { type: "string", minLength: 1, description: "Target workout UUID or 'latest' (provide workoutId or workoutDate)" },
+        workoutDate: { type: "string", description: "Target calendar date 'YYYY-MM-DD' in BX timezone" },
+        replace: { type: "boolean", description: "Set true to replace existing exercise annotations on the target workout; false/omitted appends" },
+        text: {
+          type: "string",
+          maxLength: 4000,
+          description: "Multiline workout text (one exercise per line, e.g. 'Bench Press 60kg 8x3\\nLat Pulldown 45kg 12x3'; cannot combine with exercises)"
+        },
+        exercises: {
+          type: "array",
+          minItems: 1,
+          maxItems: 50,
+          description: "Structured exercise entries to log in batch (max 50; cannot combine with text)",
+          items: {
+            type: "object",
+            required: ["exercise"],
+            properties: {
+              exercise: { type: "string", minLength: 1, maxLength: 2000, description: "Exercise key, zh/en title, alias, or UUID" },
+              setGroups: SET_GROUP_SCHEMA,
+              setsText: { type: "string", description: "Sets shorthand such as '60kg 8x3'" },
+              sets: RAW_SET_SCHEMA
+            }
+          }
+        },
+        requestId: { type: "string", description: "Optional idempotency key" },
+        client: { type: "string", description: "Optional calling AI client identifier" }
       }
     }
   },
   {
     name: "bx_update_workout_exercise",
     title: "Update BX Workout Exercise",
-    description: "Update the exercise, sets, reps, weightKg, or position of an annotated workout entry by entryId.",
+    description:
+      "Update the exercise, sets, setsText shorthand (e.g. '60kg 8x3'), weightKg, or position of an annotated workout entry. Locate the entry by 'entryId', or by 'workoutId' (UUID or 'latest') / 'workoutDate' ('YYYY-MM-DD') with 'targetExercise' or 'exercise'.",
     inputSchema: {
       type: "object",
-      required: ["entryId"],
       properties: {
-        entryId: { type: "string", minLength: 1 },
-        exercise: { type: "string" },
+        entryId: { type: "string", minLength: 1, description: "Annotated workout entry UUID or 'pending:<requestId>' (optional if workoutId/workoutDate resolves it)" },
+        workoutId: { type: "string", minLength: 1, description: "Target workout UUID or 'latest' when resolving entry without entryId" },
+        workoutDate: { type: "string", description: "Target workout calendar date 'YYYY-MM-DD' when resolving entry without entryId" },
+        targetExercise: { type: "string", maxLength: 2000, description: "Existing exercise name/key to match inside the target workout when renaming or disambiguating" },
+        exercise: { type: "string", maxLength: 2000, description: "Replacement exercise name/key (or lookup key when entryId and targetExercise are omitted)" },
         setGroups: SET_GROUP_SCHEMA,
+        setsText: { type: "string", description: "Convenient sets shorthand such as '60kg 8x3', '40kg 15x2 45kg 10x1', or '12次3组'" },
         sets: RAW_SET_SCHEMA,
-        clearSets: { type: "boolean" },
-        position: { type: "integer", minimum: 0 },
-        requestId: { type: "string" },
-        client: { type: "string" }
+        clearSets: { type: "boolean", description: "Set true to clear all sets on the entry" },
+        position: { type: "integer", minimum: 0, description: "Zero-based display position within the workout" },
+        requestId: { type: "string", description: "Optional idempotency key" },
+        client: { type: "string", description: "Optional calling AI client identifier" }
       }
     }
   },
@@ -1419,12 +1644,13 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "bx_update_workout_type",
     title: "Set BX Workout Type",
     description:
-      "Set chosen activity type for an Apple Health workout whose healthActivityType is 'other' (fails on workouts whose type is fixed by Health).",
+      "Set chosen activity type for an Apple Health workout whose healthActivityType is 'other' (fails on workouts whose type is fixed by Health). Supports 'workoutId' (UUID or 'latest') or 'workoutDate' ('YYYY-MM-DD').",
     inputSchema: {
       type: "object",
-      required: ["workoutId", "activityType"],
+      required: ["activityType"],
       properties: {
-        workoutId: { type: "string", minLength: 1 },
+        workoutId: { type: "string", minLength: 1, description: "Target workout UUID or 'latest' (provide workoutId or workoutDate)" },
+        workoutDate: { type: "string", description: "Target workout date 'YYYY-MM-DD' in BX timezone" },
         activityType: { type: ["string", "null"], description: "WorkoutActivity name e.g. traditionalStrengthTraining, or null to clear" },
         requestId: { type: "string" },
         client: { type: "string" }
@@ -1649,6 +1875,280 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         id: { type: "string", description: "Article UUID (provide id or slug)" },
         slug: { type: "string", description: "Article slug (provide id or slug)" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+
+  // MARK: - XYZ Reads
+  {
+    name: "xyz_get_summary",
+    title: "XYZ Reading & Marks Summary",
+    description:
+      "Read an overview of XYZ bookshelf status counts, reading minutes, currently reading books/documents, highlight/thought/bookmark totals, top tags, and latest recent documents.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {}
+    }
+  },
+  {
+    name: "xyz_list_books",
+    title: "List XYZ Books & Annotated Documents",
+    description:
+      "List books and annotated Markdown/TXT documents synced from XYZ with filters (status, format, tag, query, hasHighlights), optimistic pending overlay, and pre-pagination aggregates.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: { type: "string", enum: ["wantToRead", "reading", "finished"], description: "Filter by reading status" },
+        format: { type: "string", enum: ["epub", "pdf", "mobi", "fb2", "txt", "markdown"], description: "Filter by document/book format" },
+        tag: { type: "string", description: "Filter by tag name (with or without leading #)" },
+        query: { type: "string", description: "Search title, author, path, or tags" },
+        hasHighlights: { type: "boolean", description: "Filter to items with or without highlights" },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 }
+      }
+    }
+  },
+  {
+    name: "xyz_get_book",
+    title: "Get XYZ Book or Annotated Document",
+    description:
+      "Read one XYZ book or annotated Markdown document by bookId or title, including its highlights/thoughts, bookmarks, and rendered Markdown notes export (also readable via chaox://xyz/book/{bookId}).",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Exact bookID from xyz_list_books" },
+        title: { type: "string", description: "Book or document title lookup (used if bookId is omitted)" },
+        includeHighlights: { type: "boolean", description: "Include highlights array (default true)" },
+        includeBookmarks: { type: "boolean", description: "Include bookmarks array (default true)" },
+        includeMarkdown: { type: "boolean", description: "Include rendered Markdown notes export (default true)" }
+      }
+    }
+  },
+  {
+    name: "xyz_list_highlights",
+    title: "List XYZ Highlights & Thoughts",
+    description:
+      "Search and list highlights, quotes, personal thoughts/notes, colors, styles, and tags across all XYZ books and annotated Markdown documents, with pre-pagination aggregates.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Filter by bookID" },
+        bookTitle: { type: "string", description: "Substring filter on book/document title" },
+        color: { type: "string", enum: ["yellow", "blue", "green", "pink", "purple"], description: "Filter by highlight color" },
+        style: { type: "string", enum: ["marker", "underline", "wave"], description: "Filter by highlight visual style" },
+        tag: { type: "string", description: "Filter by highlight tag" },
+        hasNote: { type: "boolean", description: "Filter to highlights with or without a personal note/thought" },
+        from: { type: "string", description: "Optional start local date YYYY-MM-DD" },
+        to: { type: "string", description: "Optional end local date YYYY-MM-DD" },
+        query: { type: "string", description: "Search selectedText, note, chapterTitle, bookTitle, or tags" },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 }
+      }
+    }
+  },
+  {
+    name: "xyz_list_bookmarks",
+    title: "List XYZ Bookmarks",
+    description:
+      "List reading bookmarks across XYZ books and annotated Markdown documents with optional bookId, bookTitle, or keyword filters.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Filter by bookID" },
+        bookTitle: { type: "string", description: "Substring filter on book/document title" },
+        query: { type: "string", description: "Search label, snippet, chapterTitle, or bookTitle" },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 }
+      }
+    }
+  },
+  {
+    name: "xyz_list_tags",
+    title: "List XYZ Library Tags",
+    description:
+      "List distinct tags used across XYZ books and highlights with bookCount and highlightCount.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Optional substring filter on tag name" }
+      }
+    }
+  },
+  {
+    name: "xyz_list_recents",
+    title: "List XYZ Recent Documents",
+    description:
+      "Read-only snapshot of recently opened books, Markdown notes, documents, and folders in XYZ.",
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["book", "markdown", "document", "folder"], description: "Filter by recent item kind" },
+        query: { type: "string", description: "Search name, format, or relativePath" },
+        limit: { type: "integer", minimum: 1, maximum: 200 },
+        offset: { type: "integer", minimum: 0 }
+      }
+    }
+  },
+
+  // MARK: - XYZ CRUD
+  {
+    name: "xyz_update_book",
+    title: "Update XYZ Book Metadata & Status",
+    description:
+      "Queue an update to a book/document's reading status (wantToRead/reading/finished), tags (replace via 'tags', or incremental 'addTags'/'removeTags'), title, or author in XYZ.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Exact bookID (provide bookId or bookTitle)" },
+        bookTitle: { type: "string", description: "Book/document title lookup if bookId is omitted" },
+        status: { type: "string", enum: ["wantToRead", "reading", "finished"] },
+        tags: { type: "array", items: { type: "string" }, description: "Replace all book tags (cannot combine with addTags/removeTags)" },
+        addTags: { type: "array", items: { type: "string" }, description: "Append tags onto existing book tags" },
+        removeTags: { type: "array", items: { type: "string" }, description: "Remove tags from existing book tags" },
+        title: { type: "string", description: "Optional updated display title" },
+        author: { type: "string", description: "Optional updated author name" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "xyz_delete_book",
+    title: "Delete XYZ Book Record",
+    description:
+      "Queue removal of a book/document annotation record from XYZ's local library store (does not delete the source file on disk; requires allowDelete + books scope).",
+    annotations: { destructiveHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Exact bookID (provide bookId or bookTitle)" },
+        bookTitle: { type: "string", description: "Book/document title lookup if bookId is omitted" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "xyz_create_highlight",
+    title: "Create XYZ Highlight & Thought",
+    description:
+      "Queue a new highlight/quote with optional personal note/thought, color, style, and tags on an existing XYZ book or annotated Markdown document.",
+    inputSchema: {
+      type: "object",
+      required: ["selectedText"],
+      properties: {
+        bookId: { type: "string", description: "Target bookID (provide bookId or bookTitle)" },
+        bookTitle: { type: "string", description: "Target book/document title if bookId is omitted" },
+        selectedText: { type: "string", description: "Quoted passage (max 4000 chars)" },
+        note: { type: "string", description: "Optional personal thought/commentary (max 8000 chars)" },
+        color: { type: "string", enum: ["yellow", "blue", "green", "pink", "purple"], description: "Highlight color (default yellow)" },
+        style: { type: "string", enum: ["marker", "underline", "wave"], description: "Visual highlight style (default marker)" },
+        tags: { type: "array", items: { type: "string" }, description: "Optional tags (with or without leading #)" },
+        chapterIndex: { type: "integer", minimum: 0, description: "Optional 0-based chapter or PDF page index (default 0)" },
+        chapterTitle: { type: "string", description: "Optional chapter/section heading title" },
+        startOffset: { type: "integer", minimum: 0, description: "Optional character start offset" },
+        endOffset: { type: "integer", minimum: 0, description: "Optional character end offset" },
+        stableId: { type: "string", description: "Optional deterministic UUID for deduplication" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "xyz_update_highlight",
+    title: "Update XYZ Highlight or Thought",
+    description:
+      "Queue an edit to an existing highlight's note (or clearNote=true), color, style, tags, or selectedText. Also accepts 'pending:<requestId>' to modify a queued create before sync.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Highlight UUID from xyz_list_highlights, or 'pending:<requestId>'" },
+        note: { type: "string", description: "Updated personal thought/note (max 8000 chars)" },
+        clearNote: { type: "boolean", description: "Set true to clear the note" },
+        color: { type: "string", enum: ["yellow", "blue", "green", "pink", "purple"] },
+        style: { type: "string", enum: ["marker", "underline", "wave"] },
+        tags: { type: "array", items: { type: "string" }, description: "Replace highlight tags" },
+        selectedText: { type: "string", description: "Updated quoted text (max 4000 chars)" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "xyz_delete_highlight",
+    title: "Delete XYZ Highlight",
+    description:
+      "Queue deletion of a highlight by UUID (or cancel a queued create via 'pending:<requestId>'). Requires allowDelete + highlights scope.",
+    annotations: { destructiveHint: true },
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Highlight UUID or 'pending:<requestId>'" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "xyz_create_bookmark",
+    title: "Create XYZ Bookmark",
+    description:
+      "Queue a new bookmark on an existing XYZ book or annotated Markdown document.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        bookId: { type: "string", description: "Target bookID (provide bookId or bookTitle)" },
+        bookTitle: { type: "string", description: "Target book/document title if bookId is omitted" },
+        label: { type: "string", description: "Short bookmark label" },
+        snippet: { type: "string", description: "Optional context snippet (max 1000 chars)" },
+        chapterIndex: { type: "integer", minimum: 0, description: "Optional 0-based chapter or page index (default 0)" },
+        chapterTitle: { type: "string", description: "Optional chapter/section heading title" },
+        fraction: { type: "number", minimum: 0, maximum: 1, description: "Optional fractional position 0..1 (default 0)" },
+        stableId: { type: "string", description: "Optional deterministic UUID for deduplication" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "xyz_update_bookmark",
+    title: "Update XYZ Bookmark",
+    description:
+      "Queue an edit to an existing bookmark's label or snippet (also accepts 'pending:<requestId>' to modify a queued create before sync).",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Bookmark UUID or 'pending:<requestId>'" },
+        label: { type: "string", description: "Updated bookmark label" },
+        snippet: { type: "string", description: "Updated snippet text" },
+        requestId: { type: "string" },
+        client: { type: "string" }
+      }
+    }
+  },
+  {
+    name: "xyz_delete_bookmark",
+    title: "Delete XYZ Bookmark",
+    description:
+      "Queue deletion of a bookmark by UUID (or cancel a queued create via 'pending:<requestId>'). Requires allowDelete + bookmarks scope.",
+    annotations: { destructiveHint: true },
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Bookmark UUID or 'pending:<requestId>'" },
         requestId: { type: "string" },
         client: { type: "string" }
       }

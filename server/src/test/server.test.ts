@@ -123,7 +123,7 @@ test("supports full SX + BX snapshot upload, MCP tools/resources/prompts, optimi
     body: { jsonrpc: "2.0", id: 2, method: "tools/list" }
   });
   const tools = (toolsRes.data.result as { tools: Array<{ name: string }> }).tools;
-  assert.equal(tools.length, 72);
+  assert.equal(tools.length, 88);
 
   const skillRes = await callJson(env, "/mcp", {
     method: "POST",
@@ -1141,7 +1141,7 @@ test("exposes complete SX MCP tool & property descriptions and fieldGuide in sx_
       }>;
     }
   ).tools;
-  assert.equal(tools.length, 72);
+  assert.equal(tools.length, 88);
 
   const sxTools = tools.filter((t) => t.name.startsWith("sx_"));
   assert.ok(sxTools.length >= 25);
@@ -3141,4 +3141,1633 @@ test("normalizes SX slogan language/rules/priorities and applies pair-aware pend
   assert.ok(enItems.some((s) => s.text === "Late night, get some rest"));
   assert.ok(enItems.some((s) => s.text === "Happy New Year"));
   assert.equal(enItems.some((s) => s.text === "Fresh morning start"), false);
+});
+
+test("enforces BX text limits (name<=2000, note<=4000), exposes headline+note across summary/lists, and supports clearNote", async () => {
+  const env = makeEnv();
+  const foodId = "aaaaaaaa-1111-1111-1111-111111111111";
+  const foodLegacyId = "bbbbbbbb-2222-2222-2222-222222222222";
+  const skinId = "cccccccc-3333-3333-3333-333333333333";
+
+  await callJson(env, "/sync/bx/snapshot", {
+    method: "PUT",
+    body: {
+      bundleId: "ai.chaox.bx",
+      appVersion: "1.2",
+      permission: "readWrite",
+      policy: {
+        allowRead: true,
+        allowCreate: true,
+        allowUpdate: true,
+        allowDelete: true,
+        allowedDomains: ["food", "skin", "toilet", "workouts"],
+        consentAcknowledged: true
+      },
+      catalog: {
+        timeZoneIdentifier: "Asia/Shanghai",
+        mealTypes: ["breakfast", "lunch", "dinner", "snack"],
+        skinProducts: ["sunscreen", "moisturizer", "bodyLotion", "medicine", "other"]
+      },
+      summary: {
+        timeZoneIdentifier: "Asia/Shanghai",
+        today: {
+          date: "2026-11-22",
+          totalCalories: 780,
+          unknownCaloriesCount: 0,
+          mealCount: 1,
+          meals: [
+            {
+              id: foodId,
+              mealType: "lunch",
+              name: "桌垫上；轻食鸡胸肉沙拉（视觉估算）\n\n鸡胸 180g，区间 520-680 kcal",
+              calories: 600,
+              eatenAt: "2026-11-22T04:10:00Z"
+            }
+          ]
+        },
+        days: []
+      },
+      datasets: {
+        food: [
+          {
+            id: foodId,
+            eatenAt: "2026-11-22T04:10:00Z",
+            meal: "lunch",
+            name: "轻食鸡胸肉沙拉",
+            note: "桌垫拍摄；鸡胸肉 180g，区间 520-680 kcal，下单 11:50",
+            calories: 600
+          },
+          {
+            id: foodLegacyId,
+            eatenAt: "2026-11-22T00:20:00Z",
+            meal: "breakfast",
+            name: "早餐：牛油果鸡蛋吐司（视觉估算）\n\nOrder #09，区间 380-450 kcal",
+            calories: 410
+          }
+        ],
+        skin: [
+          {
+            id: skinId,
+            appliedAt: "2026-11-22T14:00:00Z",
+            product: "medicine",
+            name: "Adapalene 0.1%",
+            note: "Thin layer on T-zone"
+          }
+        ],
+        toilet: [],
+        workouts: []
+      }
+    }
+  });
+
+  const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await callJson(env, "/mcp", {
+      method: "POST",
+      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }
+    });
+    const result = res.data.result as { isError?: boolean; content: Array<{ text: string }> };
+    const text = result.content[0].text;
+    return {
+      isError: result.isError === true,
+      parsed: result.isError === true ? ({ error: text } as Record<string, unknown>) : (JSON.parse(text) as Record<string, unknown>)
+    };
+  };
+
+  // Text limit boundaries.
+  assert.equal((await callTool(2001, "bx_record_food", { name: "a".repeat(2000), note: "b".repeat(4000) })).isError, false);
+  assert.equal((await callTool(2002, "bx_record_food", { name: "a".repeat(2001) })).isError, true);
+  assert.equal((await callTool(2003, "bx_record_food", { name: "Ok", note: "b".repeat(4001) })).isError, true);
+  assert.equal((await callTool(2004, "bx_update_food", { id: foodId, name: "a".repeat(2001) })).isError, true);
+  assert.equal((await callTool(2005, "bx_update_food", { id: foodId, note: "b".repeat(4001) })).isError, true);
+
+  assert.equal(
+    (await callTool(2006, "bx_record_skin", { product: "moisturizer", name: "c".repeat(2000), note: "d".repeat(4000) })).isError,
+    false
+  );
+  assert.equal((await callTool(2007, "bx_record_skin", { product: "moisturizer", name: "c".repeat(2001) })).isError, true);
+  assert.equal((await callTool(2008, "bx_record_skin", { product: "moisturizer", brand: "c".repeat(2001) })).isError, true);
+  assert.equal((await callTool(2009, "bx_record_skin", { product: "moisturizer", note: "d".repeat(4001) })).isError, true);
+  assert.equal((await callTool(2010, "bx_update_skin", { id: skinId, note: "d".repeat(4001) })).isError, true);
+
+  assert.equal((await callTool(2011, "bx_record_toilet", { kind: "urination", note: "e".repeat(4000) })).isError, false);
+  assert.equal((await callTool(2012, "bx_record_toilet", { kind: "urination", note: "e".repeat(4001) })).isError, true);
+
+  // Food note creation, in-place pending update, and clearNote.
+  const recMeal = await callTool(2020, "bx_record_food", {
+    name: "三文鱼poke碗",
+    note: "三文鱼 120g + 糙米 140g，外卖 Order #902，区间 520-680 kcal，实际 18:40 进食",
+    mealType: "dinner",
+    calories: 600,
+    recordedAt: "2026-11-22 18:40",
+    requestId: "bx-food-poke"
+  });
+  assert.equal(recMeal.isError, false);
+  assert.equal(
+    (recMeal.parsed.normalizedPayload as Record<string, unknown>).note,
+    "三文鱼 120g + 糙米 140g，外卖 Order #902，区间 520-680 kcal，实际 18:40 进食"
+  );
+
+  const updPendingFood = await callTool(2021, "bx_update_food", {
+    id: "pending:bx-food-poke",
+    note: "三文鱼 150g，区间 550-700 kcal"
+  });
+  assert.equal(updPendingFood.isError, false);
+  assert.equal(updPendingFood.parsed.updatedPending, true);
+  assert.equal((updPendingFood.parsed.normalizedPayload as Record<string, unknown>).note, "三文鱼 150g，区间 550-700 kcal");
+
+  const clearPendingSkin = await callTool(2022, "bx_record_skin", {
+    product: "sunscreen",
+    name: "Biore UV",
+    note: "出门前涂抹面部",
+    requestId: "bx-skin-biore"
+  });
+  assert.equal(clearPendingSkin.isError, false);
+  const clrSkin = await callTool(2023, "bx_update_skin", {
+    id: "pending:bx-skin-biore",
+    clearNote: true
+  });
+  assert.equal(clrSkin.isError, false);
+  assert.equal((clrSkin.parsed.normalizedPayload as Record<string, unknown>).note, undefined);
+
+  const clrCommittedSkin = await callTool(2024, "bx_update_skin", {
+    id: skinId,
+    clearNote: true,
+    requestId: "bx-skin-clr"
+  });
+  assert.equal(clrCommittedSkin.isError, false);
+  assert.equal((clrCommittedSkin.parsed.normalizedPayload as Record<string, unknown>).clearNote, true);
+
+  // Verify bx_get_summary, bx_list_food, and bx_list_skin surface headline & note and search note text.
+  const summaryRes = await callTool(2025, "bx_get_summary", { date: "2026-11-22" });
+  const summaryMeals = (summaryRes.parsed.committedDay as { meals: Array<{ headline?: string; note?: string | null }> }).meals;
+  assert.equal(summaryMeals[0].headline, "轻食鸡胸肉沙拉");
+  assert.equal(summaryMeals[0].note, "鸡胸 180g，区间 520-680 kcal");
+
+  const foodListAll = await callTool(2026, "bx_list_food", {});
+  const foodItems = foodListAll.parsed.items as Array<{ id: string; headline?: string; note?: string | null }>;
+  const legacyFood = foodItems.find((i) => i.id === foodLegacyId);
+  assert.equal(legacyFood?.headline, "牛油果鸡蛋吐司");
+  assert.equal(legacyFood?.note, "Order #09，区间 380-450 kcal");
+
+  const pokeSearch = await callTool(2027, "bx_list_food", { query: "550-700" });
+  const pokeItems = pokeSearch.parsed.items as Array<{ id: string; headline?: string; note?: string | null }>;
+  assert.equal(pokeItems.length, 1);
+  assert.equal(pokeItems[0].headline, "三文鱼poke碗");
+
+  const skinList = await callTool(2028, "bx_list_skin", {});
+  const skinItems = skinList.parsed.items as Array<{ id: string; headline?: string; note?: string | null }>;
+  assert.equal(skinItems.find((s) => s.id === skinId)?.note, null);
+  assert.equal(skinItems.find((s) => s.id === "pending:bx-skin-biore")?.headline, "Biore UV");
+});
+
+test("supports BX setsText shorthand, latest/workoutDate targeting, and bx_set_workout_exercises batch writes & permissions", async () => {
+  const env = makeEnv();
+  const workoutNov22 = "11111111-aaaa-1111-1111-111111111111";
+  const workoutNov21 = "22222222-bbbb-2222-2222-222222222222";
+  const committedPulldownEntry = "33333333-cccc-3333-3333-333333333333";
+
+  const snapshotBase = (permission: "appendOnly" | "readWrite") => ({
+    bundleId: "ai.chaox.bx",
+    appVersion: "1.2",
+    permission,
+    capabilities: ["workouts", "food", "skin", "toilet"],
+    catalog: { timeZoneIdentifier: "Asia/Shanghai" },
+    summary: { today: { date: "2026-11-22" }, days: [] },
+    datasets: {
+      exercises: [
+        {
+          id: "aaaaaaaa-0000-0000-0000-000000000001",
+          key: "barbellBenchPress",
+          nameZh: "杠铃卧推",
+          nameEn: "Barbell Bench Press",
+          aliases: ["Bench Press", "卧推"],
+          group: "chest",
+          equipment: ["barbell"]
+        },
+        {
+          id: "bbbbbbbb-0000-0000-0000-000000000002",
+          key: "latPulldown",
+          nameZh: "高位下拉",
+          nameEn: "Lat Pulldown",
+          aliases: ["Pulldown"],
+          group: "back",
+          equipment: ["cableMachine"]
+        },
+        {
+          id: "cccccccc-0000-0000-0000-000000000003",
+          key: "barbellRow",
+          nameZh: "杠铃划船",
+          nameEn: "Barbell Row",
+          aliases: ["Bent Over Row"],
+          group: "back",
+          equipment: ["barbell"]
+        }
+      ],
+      workouts: [
+        {
+          id: workoutNov22,
+          source: "healthKit",
+          start: "2026-11-22T18:00:00+08:00",
+          end: "2026-11-22T19:00:00+08:00",
+          durationMinutes: 60,
+          healthActivityName: "traditionalStrengthTraining",
+          effectiveActivityName: "traditionalStrengthTraining",
+          canChooseType: false,
+          frameReadOnly: true,
+          exercises: [
+            {
+              entryId: committedPulldownEntry,
+              workoutId: workoutNov22,
+              exerciseId: "bbbbbbbb-0000-0000-0000-000000000002",
+              exerciseKey: "latPulldown",
+              nameZh: "高位下拉",
+              nameEn: "Lat Pulldown",
+              muscleGroup: "back",
+              equipment: ["cableMachine"],
+              position: 0,
+              setGroups: [{ reps: 12, sets: 3, weightKg: 45 }]
+            }
+          ]
+        },
+        {
+          id: workoutNov21,
+          source: "healthKit",
+          start: "2026-11-21T17:00:00+08:00",
+          end: "2026-11-21T17:45:00+08:00",
+          durationMinutes: 45,
+          healthActivityName: "other",
+          effectiveActivityName: "other",
+          canChooseType: true,
+          frameReadOnly: true,
+          exercises: []
+        }
+      ]
+    }
+  });
+
+  const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await callJson(env, "/mcp", {
+      method: "POST",
+      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }
+    });
+    const result = res.data.result as { isError?: boolean; content: Array<{ text: string }> };
+    const text = result.content[0].text;
+    return {
+      isError: result.isError === true,
+      parsed: result.isError === true ? ({ error: text } as Record<string, unknown>) : (JSON.parse(text) as Record<string, unknown>)
+    };
+  };
+
+  // appendOnly rejects batch set_workout_exercises (requires update permission).
+  await callJson(env, "/sync/bx/snapshot", { method: "PUT", body: snapshotBase("appendOnly") });
+  const deniedBatch = await callTool(2100, "bx_set_workout_exercises", {
+    workoutId: "latest",
+    text: "Bench Press 60kg 8x3"
+  });
+  assert.equal(deniedBatch.isError, true);
+
+  // Switch to readWrite and test full suite.
+  await callJson(env, "/sync/bx/snapshot", { method: "PUT", body: snapshotBase("readWrite") });
+
+  // Invalid setsText shorthand & missing target rejected.
+  assert.equal((await callTool(2101, "bx_add_workout_exercise", { workoutId: "latest", exercise: "Bench Press", setsText: "invalid" })).isError, true);
+  assert.equal((await callTool(2102, "bx_add_workout_exercise", { workoutId: "latest", exercise: "Bench Press", setsText: "60kg 8x25" })).isError, true);
+  assert.equal((await callTool(2103, "bx_add_workout_exercise", { exercise: "Bench Press", setsText: "60kg 8x3" })).isError, true);
+
+  // Multi-weight & Chinese shorthand on latest + workoutDate.
+  const addMulti = await callTool(2104, "bx_add_workout_exercise", {
+    workoutId: "latest",
+    exercise: "Bench Press",
+    setsText: "40kg 15x2 45kg 10x1",
+    requestId: "ex-add-bench"
+  });
+  assert.equal(addMulti.isError, false);
+  const addMultiPayload = addMulti.parsed.normalizedPayload as Record<string, unknown>;
+  assert.equal(addMultiPayload.workoutId, "latest");
+  assert.deepEqual(addMultiPayload.setGroups, [
+    { reps: 15, sets: 2, weightKg: 40 },
+    { reps: 10, sets: 1, weightKg: 45 }
+  ]);
+
+  const addChinese = await callTool(2105, "bx_add_workout_exercise", {
+    workoutDate: "2026-11-21",
+    exercise: "杠铃划船",
+    setsText: "50kg 12次3组",
+    requestId: "ex-add-row"
+  });
+  assert.equal(addChinese.isError, false);
+  assert.deepEqual((addChinese.parsed.normalizedPayload as Record<string, unknown>).setGroups, [
+    { reps: 12, sets: 3, weightKg: 50 }
+  ]);
+
+  // bx_update_workout_exercise targeting committed entry via workoutId:'latest' + targetExercise & rename + setsText.
+  const updCommitted = await callTool(2106, "bx_update_workout_exercise", {
+    workoutId: "latest",
+    targetExercise: "Lat Pulldown",
+    exercise: "barbellRow",
+    setsText: "60kg 8x3",
+    requestId: "ex-upd-pulldown"
+  });
+  assert.equal(updCommitted.isError, false);
+  assert.equal(updCommitted.parsed.resolvedWorkoutId, workoutNov22);
+  assert.equal(updCommitted.parsed.resolvedEntryId, committedPulldownEntry);
+  assert.deepEqual(updCommitted.parsed.normalizedPayload, {
+    entryId: committedPulldownEntry,
+    exercise: "barbellRow",
+    setGroups: [{ reps: 8, sets: 3, weightKg: 60 }],
+    setsText: "60kg 8x3"
+  });
+
+  // bx_update_workout_exercise targeting pending create via workoutDate edits pending in-place!
+  const updPending = await callTool(2107, "bx_update_workout_exercise", {
+    workoutDate: "2026-11-21",
+    exercise: "barbellRow",
+    setsText: "55kg 10x4"
+  });
+  assert.equal(updPending.isError, false);
+  assert.equal(updPending.parsed.updatedPending, true);
+  assert.equal(updPending.parsed.requestId, "ex-add-row");
+  assert.deepEqual((updPending.parsed.normalizedPayload as Record<string, unknown>).setGroups, [
+    { reps: 10, sets: 4, weightKg: 55 }
+  ]);
+
+  // Batch bx_set_workout_exercises: both validation errors and success with text+replace & exercises array.
+  assert.equal(
+    (
+      await callTool(2108, "bx_set_workout_exercises", {
+        workoutId: "latest",
+        text: "Bench Press 60kg 8x3",
+        exercises: [{ exercise: "Bench Press", setsText: "60kg 8x3" }]
+      })
+    ).isError,
+    true
+  );
+
+  const batchExercises = await callTool(2109, "bx_set_workout_exercises", {
+    workoutDate: "2026-11-21",
+    replace: true,
+    exercises: [
+      { exercise: "Bench Press", setsText: "60kg 8x3" },
+      { exercise: "Lat Pulldown", setGroups: [{ reps: 12, sets: 3, weightKg: 45 }] }
+    ],
+    requestId: "ex-batch-arr"
+  });
+  assert.equal(batchExercises.isError, false);
+  assert.deepEqual(batchExercises.parsed.normalizedPayload, {
+    workoutDate: "2026-11-21",
+    replace: true,
+    exercises: [
+      { exercise: "barbellBenchPress", setGroups: [{ reps: 8, sets: 3, weightKg: 60 }], setsText: "60kg 8x3" },
+      { exercise: "latPulldown", setGroups: [{ reps: 12, sets: 3, weightKg: 45 }] }
+    ],
+    stableID: "bx:remote:ex-batch-arr"
+  });
+
+  const batchMultiline = await callTool(2110, "bx_set_workout_exercises", {
+    workoutId: "latest",
+    replace: false,
+    text: "BX-WORKOUT\nBarbell Row | 70kg 8x3",
+    requestId: "ex-batch-text"
+  });
+  assert.equal(batchMultiline.isError, false);
+
+  // Verify workout overlay computes overlaid entries and sets/volume.
+  const listW = await callTool(2111, "bx_list_workouts", {});
+  const workouts = listW.parsed.items as Array<{
+    id: string;
+    exercises: Array<{ exerciseKey: string; setGroups: Array<{ reps: number; sets: number; weightKg?: number }> }>;
+  }>;
+  const nov21 = workouts.find((w) => w.id === workoutNov21);
+  assert.equal(nov21?.exercises.length, 2);
+  assert.equal(nov21?.exercises[0].exerciseKey, "barbellBenchPress");
+  assert.equal(nov21?.exercises[1].exerciseKey, "latPulldown");
+
+  const nov22 = workouts.find((w) => w.id === workoutNov22);
+  assert.ok(nov22 && nov22.exercises.some((e) => e.exerciseKey === "barbellRow"));
+
+  // Check prompts/get reflect new BX conventions.
+  const mealPrompt = await callJson(env, "/mcp", {
+    method: "POST",
+    body: { jsonrpc: "2.0", id: 2112, method: "prompts/get", params: { name: "log_meal_photo", arguments: {} } }
+  });
+  const mealPromptText = (mealPrompt.data.result as { messages: Array<{ content: { text: string } }> }).messages[0].content.text;
+  assert.match(mealPromptText, /区间 520-680 kcal/);
+
+  const workoutPrompt = await callJson(env, "/mcp", {
+    method: "POST",
+    body: { jsonrpc: "2.0", id: 2113, method: "prompts/get", params: { name: "log_workout_session", arguments: {} } }
+  });
+  const workoutPromptText = (workoutPrompt.data.result as { messages: Array<{ content: { text: string } }> }).messages[0].content.text;
+  assert.match(workoutPromptText, /bx_set_workout_exercises/);
+  assert.match(workoutPromptText, /setsText/);
+});
+
+test("SX v71 credential metadata parity, filters, link date rules, FX fields, and vault secret rejection", async () => {
+  const env = makeEnv();
+
+  const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await callJson(env, "/mcp", {
+      method: "POST",
+      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }
+    });
+    assert.equal(res.status, 200);
+    const result = res.data.result as { isError?: boolean; content: Array<{ text: string }> };
+    const text = result.content[0]?.text ?? "";
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      // Plain error text.
+    }
+    return { isError: Boolean(result.isError), text, parsed };
+  };
+
+  const now = new Date();
+  const inThreeDays = new Date(now.getTime() + 3 * 86_400_000).toISOString();
+  const threeDaysAgo = new Date(now.getTime() - 3 * 86_400_000).toISOString();
+  const inFortyDays = new Date(now.getTime() + 40 * 86_400_000).toISOString();
+
+  await callJson(env, "/sync/sx/snapshot", {
+    method: "PUT",
+    body: {
+      bundleId: "ai.chaox.sx",
+      appVersion: "1.4.0",
+      permission: "readWrite",
+      policy: {
+        allowRead: true,
+        allowCreate: true,
+        allowUpdate: true,
+        allowDelete: true,
+        allowedDomains: ["projects", "expenses", "incomes", "tags", "slogans", "credentials"],
+        consentAcknowledged: true
+      },
+      capabilities: ["projects", "expenses", "incomes", "tags", "slogans", "credentials"],
+      catalog: {
+        timeZoneIdentifier: "Asia/Shanghai",
+        summaryCurrency: "CNY",
+        supportedCurrencies: ["CNY", "USD"],
+        projects: [
+          {
+            id: "1",
+            name: "OpenAI API",
+            currency: "USD",
+            type: "autoRenew",
+            cycle: "monthly",
+            supportsExpense: true,
+            supportsIncome: false
+          }
+        ]
+      },
+      summary: {
+        summaryCurrency: "CNY",
+        expense: {
+          month: {
+            period: "month",
+            mode: "expense",
+            currency: "CNY",
+            netTotal: 144,
+            recordCount: 1,
+            fxEstimatedCount: 1,
+            fxPendingCount: 2
+          }
+        },
+        income: {}
+      },
+      datasets: {
+        projects: [
+          {
+            id: 1,
+            name: "OpenAI API",
+            price: 20,
+            currency: "USD",
+            cycle: "monthly",
+            priceType: "fixed",
+            projectType: "autoRenew",
+            cashFlowSides: "expenseOnly",
+            supportsExpense: true,
+            supportsIncome: false,
+            startDate: "2026-01-01T00:00:00Z",
+            isAutoRenew: true,
+            notes: "",
+            expenseCount: 1,
+            incomeCount: 0,
+            credentialLinkCount: 1,
+            deletable: false
+          }
+        ],
+        expenses: [
+          {
+            id: 10,
+            projectId: 1,
+            projectName: "OpenAI API",
+            amount: 20,
+            netAmount: 20,
+            refundTotal: 0,
+            currency: "USD",
+            tags: ["AI"],
+            notes: "API credit",
+            paidAt: "2026-11-20T04:00:00Z",
+            localDate: "2026-11-20",
+            localHour: 12,
+            displayDate: "2026-11-20-12",
+            fxState: "auto",
+            fxRate: 7.2
+          }
+        ],
+        credentials: [
+          {
+            id: 11,
+            username: "org-prod-key",
+            type: "API Key",
+            website: "https://platform.openai.com",
+            issuer: "OpenAI",
+            category: "apiKey",
+            email: "ops@example.com",
+            phone: "+86-13800000001",
+            additionalWebsites: ["https://api.openai.com", "https://status.openai.com"],
+            isPinned: true,
+            expiresAt: inThreeDays,
+            updatedAt: "2026-11-20T04:00:00Z",
+            hasPassword: true,
+            hasTotp: false,
+            hasCustomFields: true,
+            createdAt: "2026-01-01T00:00:00Z",
+            linkCount: 1,
+            links: [
+              {
+                projectId: 1,
+                projectName: "OpenAI API",
+                projectType: "autoRenew",
+                startDate: "2026-01-01T00:00:00Z",
+                hasStartDate: true,
+                endDate: null,
+                isAutoRenew: true,
+                nextRenewalDate: inFortyDays,
+                effectiveNextRenewalDate: inFortyDays,
+                renewalHour: 9,
+                renewalWeekdays: 127,
+                status: "autoRenew",
+                isExpiringSoon: false
+              }
+            ]
+          },
+          {
+            id: 12,
+            username: "expired-cert",
+            type: "Cert",
+            website: "https://old.example.com",
+            issuer: "OldCert",
+            category: "license",
+            email: "",
+            phone: "",
+            additionalWebsites: [],
+            isPinned: false,
+            expiresAt: threeDaysAgo,
+            updatedAt: "2026-10-01T00:00:00Z",
+            hasPassword: false,
+            hasTotp: false,
+            hasCustomFields: false,
+            createdAt: "2025-01-01T00:00:00Z",
+            linkCount: 0,
+            links: []
+          }
+        ]
+      }
+    }
+  });
+
+  // 1) Read parity: v71 fields, computed link fields, FX fields, and filters.
+  const allCreds = await callTool(2201, "sx_list_credentials", {});
+  assert.equal(allCreds.isError, false);
+  const items = allCreds.parsed.items as Array<Record<string, unknown>>;
+  assert.equal(items.length, 2);
+  const prodCred = items.find((c) => c.id === 11)!;
+  assert.equal(prodCred.category, "apiKey");
+  assert.equal(prodCred.email, "ops@example.com");
+  assert.equal(prodCred.phone, "+86-13800000001");
+  assert.deepEqual(prodCred.additionalWebsites, ["https://api.openai.com", "https://status.openai.com"]);
+  assert.equal(prodCred.isPinned, true);
+  assert.equal(prodCred.hasPassword, true);
+  assert.equal(prodCred.hasTotp, false);
+  assert.equal(prodCred.hasCustomFields, true);
+  const prodLinks = prodCred.links as Array<Record<string, unknown>>;
+  assert.equal(prodLinks[0].status, "autoRenew");
+  assert.equal(prodLinks[0].projectType, "autoRenew");
+  assert.equal(prodLinks[0].effectiveNextRenewalDate, inFortyDays);
+
+  // Filters: category, pinned, expiringOnly (must exclude already-expired #12), unlinkedOnly, expanded query.
+  const byCategory = await callTool(2202, "sx_list_credentials", { category: "apiKey" });
+  assert.deepEqual((byCategory.parsed.items as Array<{ id: number }>).map((c) => c.id), [11]);
+
+  const pinnedOnly = await callTool(2203, "sx_list_credentials", { pinned: true });
+  assert.deepEqual((pinnedOnly.parsed.items as Array<{ id: number }>).map((c) => c.id), [11]);
+
+  const expiringOnly = await callTool(2204, "sx_list_credentials", { expiringOnly: true });
+  assert.deepEqual((expiringOnly.parsed.items as Array<{ id: number }>).map((c) => c.id), [11]);
+
+  const unlinkedOnly = await callTool(2205, "sx_list_credentials", { unlinkedOnly: true });
+  assert.deepEqual((unlinkedOnly.parsed.items as Array<{ id: number }>).map((c) => c.id), [12]);
+
+  const byEmailQuery = await callTool(2206, "sx_list_credentials", { query: "ops@example.com" });
+  assert.deepEqual((byEmailQuery.parsed.items as Array<{ id: number }>).map((c) => c.id), [11]);
+
+  const byExtraSiteQuery = await callTool(2207, "sx_list_credentials", { query: "status.openai.com" });
+  assert.deepEqual((byExtraSiteQuery.parsed.items as Array<{ id: number }>).map((c) => c.id), [11]);
+
+  // FX metadata preserved in summary and expenses.
+  const summaryRes = await callTool(2208, "sx_get_summary", { period: "month", mode: "expense" });
+  assert.equal(summaryRes.isError, false);
+  const bucket = summaryRes.parsed.committedBucket as { fxEstimatedCount?: number; fxPendingCount?: number };
+  assert.equal(bucket.fxEstimatedCount, 1);
+  assert.equal(bucket.fxPendingCount, 2);
+
+  const expList = await callTool(2209, "sx_list_expenses", {});
+  const firstExp = (expList.parsed.items as Array<Record<string, unknown>>)[0];
+  assert.equal(firstExp.fxState, "auto");
+  assert.equal(firstExp.fxRate, 7.2);
+
+  // 2) Reject Vault secret fields (including customFields) and invalid category.
+  for (const forbidden of ["password", "authenticator", "recoveryCodes", "notes", "customFields"]) {
+    const blockedCreate = await callTool(2210, "sx_create_credential", {
+      username: "bad-user",
+      [forbidden]: "secret-value"
+    });
+    assert.equal(blockedCreate.isError, true, `Expected rejection for create ${forbidden}`);
+    assert.match(blockedCreate.text, /Credential Vault/i);
+
+    const blockedUpdate = await callTool(2211, "sx_update_credential", {
+      id: 11,
+      [forbidden]: "secret-value"
+    });
+    assert.equal(blockedUpdate.isError, true, `Expected rejection for update ${forbidden}`);
+    assert.match(blockedUpdate.text, /Credential Vault/i);
+  }
+
+  const badCategory = await callTool(2212, "sx_create_credential", {
+    username: "bad-cat",
+    category: "bankAccount"
+  });
+  assert.equal(badCategory.isError, true);
+  assert.match(badCategory.text, /Invalid credential category/i);
+
+  // 3) Create & update with v71 fields + pending overlay verification.
+  const created = await callTool(2213, "sx_create_credential", {
+    username: "root@vps",
+    category: "SERVER",
+    email: "admin@vps.example",
+    phone: "+1-555-0100",
+    additionalWebsites: ["https://panel.vps.example", "https://panel.vps.example", "  "],
+    isPinned: true,
+    expiresAt: "2027-01-15",
+    requestId: "cred-v71-create"
+  });
+  assert.equal(created.isError, false);
+  assert.deepEqual(created.parsed.normalizedPayload, {
+    username: "root@vps",
+    category: "server",
+    email: "admin@vps.example",
+    phone: "+1-555-0100",
+    additionalWebsites: ["https://panel.vps.example"],
+    isPinned: true,
+    expiresAt: "2027-01-14T16:00:00.000Z"
+  });
+
+  const conflictClear = await callTool(2214, "sx_update_credential", {
+    id: 11,
+    expiresAt: "2027-02-01",
+    clearExpiresAt: true
+  });
+  assert.equal(conflictClear.isError, true);
+
+  const updated = await callTool(2215, "sx_update_credential", {
+    id: 11,
+    category: "license",
+    isPinned: false,
+    clearExpiresAt: true,
+    additionalWebsites: ["https://console.openai.com"],
+    requestId: "cred-v71-update"
+  });
+  assert.equal(updated.isError, false);
+
+  // 4) Turning off isAutoRenew on link preserves effectiveNextRenewalDate as endDate in pending overlay.
+  const turnOffRenew = await callTool(2216, "sx_update_credential_link", {
+    credentialId: 11,
+    projectId: 1,
+    isAutoRenew: false,
+    requestId: "cred-v71-turnoff-renew"
+  });
+  assert.equal(turnOffRenew.isError, false);
+
+  const listedAfterMutations = await callTool(2217, "sx_list_credentials", {});
+  const updatedItems = listedAfterMutations.parsed.items as Array<Record<string, unknown>>;
+  const cred11After = updatedItems.find((c) => c.id === 11)!;
+  assert.equal(cred11After.category, "license");
+  assert.equal(cred11After.isPinned, false);
+  assert.equal(cred11After.expiresAt, null);
+  assert.deepEqual(cred11After.additionalWebsites, ["https://console.openai.com"]);
+  const link11After = (cred11After.links as Array<Record<string, unknown>>)[0];
+  assert.equal(link11After.isAutoRenew, false);
+  assert.equal(link11After.endDate, inFortyDays);
+  assert.equal(link11After.nextRenewalDate, null);
+
+  const pendingCreated = updatedItems.find((c) => c.id === -1)!;
+  assert.equal(pendingCreated.category, "server");
+  assert.equal(pendingCreated.isPinned, true);
+  assert.deepEqual(pendingCreated.additionalWebsites, ["https://panel.vps.example"]);
+});
+
+test("SX strictly rejects invalid/non-positive IDs (never clamps -1 to 1), exposes pendingRequestId on all overlays, and supports pendingRequestId on projects & credentials", async () => {
+  const env = makeEnv();
+
+  const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await callJson(env, "/mcp", {
+      method: "POST",
+      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }
+    });
+    const result = res.data.result as { isError?: boolean; content: Array<{ text: string }> };
+    const text = result.content[0].text;
+    return {
+      isError: Boolean(result.isError),
+      text,
+      parsed: result.isError ? null : (JSON.parse(text) as Record<string, unknown>)
+    };
+  };
+
+  // 1) Verify MCP tool schemas never declare minimum: 1 on SX entity/reference IDs
+  // (preventing client/proxy clamping of -1 to 1) and advertise pendingRequestId for projects & credentials.
+  const toolsListRes = await callJson(env, "/mcp", {
+    method: "POST",
+    body: { jsonrpc: "2.0", id: 2300, method: "tools/list", params: {} }
+  });
+  const tools = (
+    toolsListRes.data.result as {
+      tools: Array<{
+        name: string;
+        inputSchema?: { required?: string[]; properties?: Record<string, Record<string, unknown>> };
+      }>;
+    }
+  ).tools;
+  const sxIdProps = new Set(["id", "projectId", "credentialId", "paymentId", "incomeId"]);
+  for (const tool of tools) {
+    if (!tool.name.startsWith("sx_")) continue;
+    const props = tool.inputSchema?.properties ?? {};
+    for (const [propName, schema] of Object.entries(props)) {
+      if (sxIdProps.has(propName)) {
+        assert.equal(
+          schema.minimum,
+          undefined,
+          `Tool ${tool.name}.${propName} must not set schema minimum (could clamp -1 to 1)`
+        );
+      }
+    }
+  }
+  for (const name of ["sx_update_project", "sx_delete_project", "sx_update_credential", "sx_delete_credential"]) {
+    const tool = tools.find((entry) => entry.name === name);
+    assert.ok(tool, `Missing tool ${name}`);
+    assert.ok(tool.inputSchema?.properties?.pendingRequestId, `${name} must declare pendingRequestId`);
+    assert.ok(!(tool.inputSchema?.required ?? []).includes("id"), `${name} must not require id when pendingRequestId is supported`);
+  }
+
+  // Seed synced SX snapshot & datasets (including Project #1 Apple Developer, Credential #11, Expense #101, Income #201, Tag #301, Slogan #401).
+  await callJson(env, "/sync/sx/snapshot", {
+    method: "PUT",
+    body: {
+      bundleId: "ai.chaox.sx",
+      appVersion: "1.4.0",
+      permission: "readWrite",
+      policy: {
+        allowRead: true,
+        allowCreate: true,
+        allowUpdate: true,
+        allowDelete: true,
+        allowedDomains: ["projects", "expenses", "incomes", "tags", "slogans", "credentials"],
+        consentAcknowledged: true
+      },
+      capabilities: ["projects", "expenses", "incomes", "tags", "slogans", "credentials"],
+      catalog: {
+        summaryCurrency: "USD",
+        supportedCurrencies: ["CNY", "USD"],
+        timeZoneIdentifier: "Asia/Shanghai",
+        projects: [
+          {
+            id: 1,
+            name: "Apple Developer",
+            currency: "USD",
+            supportsExpense: true,
+            supportsIncome: true
+          }
+        ],
+        tags: ["Work"]
+      },
+      datasets: {
+        projects: [
+          {
+            id: 1,
+            name: "Apple Developer",
+            price: 99,
+            currency: "USD",
+            cycle: "yearly",
+            priceType: "fixed",
+            projectType: "autoRenew",
+            cashFlowSides: "both",
+            supportsExpense: true,
+            supportsIncome: true,
+            startDate: "2025-01-01T00:00:00Z",
+            endDate: null,
+            isAutoRenew: true,
+            notes: "Original synced notes",
+            expenseCount: 1,
+            incomeCount: 1,
+            credentialLinkCount: 1,
+            deletable: false
+          }
+        ],
+        expenses: [
+          {
+            id: 101,
+            projectId: 1,
+            projectName: "Apple Developer",
+            amount: 99,
+            netAmount: 99,
+            refundTotal: 0,
+            currency: "USD",
+            tags: ["Work"],
+            notes: "Annual renewal",
+            paidAt: "2026-12-01T04:00:00Z",
+            refunds: []
+          }
+        ],
+        incomes: [
+          {
+            id: 201,
+            projectId: 1,
+            projectName: "Apple Developer",
+            amount: 500,
+            netAmount: 500,
+            reversalTotal: 0,
+            currency: "USD",
+            tags: ["Work"],
+            notes: "App Store payout",
+            receivedAt: "2026-12-01T04:00:00Z",
+            reversals: []
+          }
+        ],
+        tags: [{ id: 301, name: "Work", expenseCount: 1, incomeCount: 1 }],
+        slogans: [
+          {
+            id: 401,
+            language: "zh",
+            text: "稳步前行",
+            emoji: null,
+            ruleType: "default",
+            ruleValue: "{}",
+            priority: 10,
+            isEnabled: true,
+            pairId: null
+          }
+        ],
+        credentials: [
+          {
+            id: 11,
+            username: "ops@apple.dev",
+            type: "Login",
+            website: "developer.apple.com",
+            issuer: "Apple",
+            category: "login",
+            email: "ops@apple.dev",
+            phone: "",
+            additionalWebsites: [],
+            isPinned: false,
+            expiresAt: null,
+            updatedAt: "2026-12-01T00:00:00Z",
+            createdAt: "2025-01-01T00:00:00Z",
+            linkCount: 1,
+            links: [
+              {
+                projectId: 1,
+                projectName: "Apple Developer",
+                projectType: "autoRenew",
+                startDate: "2025-01-01T00:00:00Z",
+                hasStartDate: true,
+                endDate: null,
+                isAutoRenew: true,
+                nextRenewalDate: "2027-01-01T00:00:00Z",
+                effectiveNextRenewalDate: "2027-01-01T00:00:00Z",
+                renewalHour: 9,
+                renewalWeekdays: 127
+              }
+            ]
+          }
+        ]
+      }
+    }
+  });
+
+  // 2) Exact live repro: create queued project -> list returns pendingRequestId ->
+  // sx_update_project(id: -1) is rejected without touching Project #1 -> pendingRequestId updates & cancels cleanly.
+  const tempProjReqId = "chaox-sx-maint-test-project-20261208";
+  const createdProj = await callTool(2301, "sx_create_project", {
+    name: "CHAOX-TEST-20261208",
+    price: 10,
+    currency: "USD",
+    requestId: tempProjReqId
+  });
+  assert.equal(createdProj.isError, false);
+
+  const listedProjects = await callTool(2302, "sx_list_projects", {});
+  assert.equal(listedProjects.isError, false);
+  const projectItems = listedProjects.parsed!.items as Array<Record<string, unknown>>;
+  const queuedProj = projectItems.find((p) => p.name === "CHAOX-TEST-20261208");
+  assert.ok(queuedProj);
+  assert.equal(queuedProj.id, -1);
+  assert.equal(queuedProj.pendingStatus, "queued_create");
+  assert.equal(queuedProj.pendingRequestId, tempProjReqId);
+
+  const badNegProjUpdate = await callTool(2303, "sx_update_project", {
+    id: -1,
+    notes: "Must not mutate Project #1"
+  });
+  assert.equal(badNegProjUpdate.isError, true);
+  assert.match(badNegProjUpdate.text, /Invalid 'id' \(-1\)/);
+  assert.match(badNegProjUpdate.text, /pendingRequestId/);
+
+  const ambiguousProjUpdate = await callTool(2304, "sx_update_project", {
+    id: 1,
+    pendingRequestId: tempProjReqId,
+    notes: "Ambiguous"
+  });
+  assert.equal(ambiguousProjUpdate.isError, true);
+  assert.match(ambiguousProjUpdate.text, /not both/i);
+
+  // Confirm Project #1 was NOT mutated and no update_project was queued.
+  const pendingAfterBad = await callTool(2305, "chaox_list_pending", { app: "sx" });
+  assert.equal(pendingAfterBad.parsed!.totalCount, 1);
+  const projectsAfterBad = await callTool(2306, "sx_list_projects", {});
+  const proj1 = (projectsAfterBad.parsed!.items as Array<Record<string, unknown>>).find((p) => p.id === 1)!;
+  assert.equal(proj1.name, "Apple Developer");
+  assert.equal(proj1.notes, "Original synced notes");
+  assert.equal(proj1.pendingStatus, undefined);
+
+  // In-place patch via pendingRequestId.
+  const patchedProj = await callTool(2307, "sx_update_project", {
+    pendingRequestId: tempProjReqId,
+    name: "CHAOX-TEST-UPDATED",
+    price: 25.5,
+    projectType: "autoRenew",
+    notes: "Updated while pending"
+  });
+  assert.equal(patchedProj.isError, false);
+  assert.equal(patchedProj.parsed!.updatedPending, true);
+  assert.equal((patchedProj.parsed!.normalizedPayload as Record<string, unknown>).isAutoRenew, true);
+
+  const projectsAfterPatch = await callTool(2308, "sx_list_projects", {});
+  const patchedQueuedProj = (projectsAfterPatch.parsed!.items as Array<Record<string, unknown>>).find(
+    (p) => p.pendingRequestId === tempProjReqId
+  )!;
+  assert.equal(patchedQueuedProj.name, "CHAOX-TEST-UPDATED");
+  assert.equal(patchedQueuedProj.price, 25.5);
+  assert.equal(patchedQueuedProj.projectType, "autoRenew");
+  assert.equal(patchedQueuedProj.isAutoRenew, true);
+  assert.equal(patchedQueuedProj.notes, "Updated while pending");
+
+  // Cancel queued project create via sx_delete_project(pendingRequestId).
+  const cancelledProj = await callTool(2309, "sx_delete_project", {
+    pendingRequestId: tempProjReqId
+  });
+  assert.equal(cancelledProj.isError, false);
+  assert.equal(cancelledProj.parsed!.cancelledPending, true);
+  assert.equal(cancelledProj.parsed!.op, "create_project");
+  const pendingAfterCancel = await callTool(2310, "chaox_list_pending", { app: "sx" });
+  assert.equal(pendingAfterCancel.parsed!.totalCount, 0);
+
+  // Concurrent sync receipt fallback for projects + cross-entity receipt op guard.
+  await callTool(2311, "sx_create_project", {
+    name: "Synced-Fallback-Proj",
+    requestId: "proj-sync-fallback"
+  });
+  await callJson(env, "/sync/sx/ack", {
+    method: "POST",
+    body: {
+      receipts: [
+        {
+          schemaVersion: SCHEMA_VERSION,
+          requestId: "proj-sync-fallback",
+          app: "sx",
+          op: "create_project",
+          status: "applied",
+          processedAt: "2026-12-08T08:00:00.000Z",
+          recordId: "42"
+        }
+      ]
+    }
+  });
+  const wrongEntityFallback = await callTool(2312, "sx_update_credential", {
+    pendingRequestId: "proj-sync-fallback",
+    username: "wrong-entity"
+  });
+  assert.equal(wrongEntityFallback.isError, true);
+  assert.match(wrongEntityFallback.text, /expected 'create_credential'/);
+
+  const fallbackProjUpd = await callTool(2313, "sx_update_project", {
+    pendingRequestId: "proj-sync-fallback",
+    notes: "Resolved after sync",
+    requestId: "proj-fallback-upd"
+  });
+  assert.equal(fallbackProjUpd.isError, false);
+  assert.equal(fallbackProjUpd.parsed!.resolvedFromSyncedReceipt, true);
+  assert.equal((fallbackProjUpd.parsed!.normalizedPayload as Record<string, unknown>).id, 42);
+
+  const fallbackProjDel = await callTool(2314, "sx_delete_project", {
+    pendingRequestId: "proj-sync-fallback",
+    requestId: "proj-fallback-del"
+  });
+  assert.equal(fallbackProjDel.isError, false);
+  assert.equal(fallbackProjDel.parsed!.resolvedFromSyncedReceipt, true);
+  assert.equal((fallbackProjDel.parsed!.normalizedPayload as Record<string, unknown>).id, 42);
+
+  await callTool(2315, "chaox_cancel_pending", { requestId: "proj-fallback-upd" });
+  await callTool(2316, "chaox_cancel_pending", { requestId: "proj-fallback-del" });
+
+  // 3) Full pendingRequestId parity for credentials (create -> list -> reject id:-1 -> patch incl clearExpiresAt -> cancel -> sync fallback).
+  const tempCredReqId = "cred-pending-parity-1";
+  const createdCred = await callTool(2320, "sx_create_credential", {
+    username: "temp-api@example.com",
+    category: "apiKey",
+    expiresAt: "2027-06-01",
+    projectName: "Apple Developer",
+    requestId: tempCredReqId
+  });
+  assert.equal(createdCred.isError, false);
+
+  const listedCreds = await callTool(2321, "sx_list_credentials", {});
+  const queuedCred = (listedCreds.parsed!.items as Array<Record<string, unknown>>).find(
+    (c) => c.pendingRequestId === tempCredReqId
+  )!;
+  assert.ok(queuedCred);
+  assert.equal(queuedCred.id, -1);
+  assert.equal(queuedCred.pendingStatus, "queued_create");
+  const queuedCredLinks = queuedCred.links as Array<Record<string, unknown>>;
+  assert.equal(queuedCredLinks.length, 1);
+  assert.equal(queuedCredLinks[0].pendingStatus, "queued_create");
+  assert.equal(queuedCredLinks[0].pendingRequestId, tempCredReqId);
+  assert.equal(queuedCredLinks[0].projectType, "autoRenew");
+
+  const badNegCredUpdate = await callTool(2322, "sx_update_credential", {
+    id: -1,
+    username: "must-not-touch-11"
+  });
+  assert.equal(badNegCredUpdate.isError, true);
+  assert.match(badNegCredUpdate.text, /Invalid 'id' \(-1\)/);
+
+  const patchedCred = await callTool(2323, "sx_update_credential", {
+    pendingRequestId: tempCredReqId,
+    username: "temp-api-updated@example.com",
+    isPinned: true,
+    clearExpiresAt: true
+  });
+  assert.equal(patchedCred.isError, false);
+  assert.equal(patchedCred.parsed!.updatedPending, true);
+  const patchedCredPayload = patchedCred.parsed!.normalizedPayload as Record<string, unknown>;
+  assert.equal(patchedCredPayload.username, "temp-api-updated@example.com");
+  assert.equal(patchedCredPayload.isPinned, true);
+  assert.equal(patchedCredPayload.expiresAt, undefined);
+  assert.equal(patchedCredPayload.clearExpiresAt, undefined);
+
+  const cancelledCred = await callTool(2324, "sx_delete_credential", {
+    pendingRequestId: tempCredReqId
+  });
+  assert.equal(cancelledCred.isError, false);
+  assert.equal(cancelledCred.parsed!.cancelledPending, true);
+  assert.equal(cancelledCred.parsed!.op, "create_credential");
+
+  // Synced receipt fallback for credentials.
+  await callTool(2325, "sx_create_credential", {
+    username: "sync-cred@example.com",
+    requestId: "cred-sync-fallback"
+  });
+  await callJson(env, "/sync/sx/ack", {
+    method: "POST",
+    body: {
+      receipts: [
+        {
+          schemaVersion: SCHEMA_VERSION,
+          requestId: "cred-sync-fallback",
+          app: "sx",
+          op: "create_credential",
+          status: "applied",
+          processedAt: "2026-12-08T08:05:00.000Z",
+          recordId: "77"
+        }
+      ]
+    }
+  });
+  const fallbackCredUpd = await callTool(2326, "sx_update_credential", {
+    pendingRequestId: "cred-sync-fallback",
+    isPinned: true,
+    requestId: "cred-fallback-upd"
+  });
+  assert.equal(fallbackCredUpd.isError, false);
+  assert.equal(fallbackCredUpd.parsed!.resolvedFromSyncedReceipt, true);
+  assert.equal((fallbackCredUpd.parsed!.normalizedPayload as Record<string, unknown>).id, 77);
+
+  const fallbackCredDel = await callTool(2327, "sx_delete_credential", {
+    pendingRequestId: "cred-sync-fallback",
+    requestId: "cred-fallback-del"
+  });
+  assert.equal(fallbackCredDel.isError, false);
+  assert.equal(fallbackCredDel.parsed!.resolvedFromSyncedReceipt, true);
+  assert.equal((fallbackCredDel.parsed!.normalizedPayload as Record<string, unknown>).id, 77);
+
+  await callTool(2328, "chaox_cancel_pending", { requestId: "cred-fallback-upd" });
+  await callTool(2329, "chaox_cancel_pending", { requestId: "cred-fallback-del" });
+  assert.equal((await callTool(2330, "chaox_list_pending", { app: "sx" })).parsed!.totalCount, 0);
+
+  // 4) Strict ID validation matrix: -1, 0, 1.5, true, "1" MUST fail with zero inbox writes across EVERY SX mutation & link tool.
+  const badIds: unknown[] = [-1, 0, 1.5, true, "1"];
+  const invalidCalls: Array<{ name: string; buildArgs: (badId: unknown) => Record<string, unknown> }> = [
+    { name: "sx_update_project", buildArgs: (badId) => ({ id: badId, notes: "x" }) },
+    { name: "sx_delete_project", buildArgs: (badId) => ({ id: badId }) },
+    { name: "sx_update_credential", buildArgs: (badId) => ({ id: badId, username: "x" }) },
+    { name: "sx_delete_credential", buildArgs: (badId) => ({ id: badId }) },
+    { name: "sx_create_credential", buildArgs: (badId) => ({ username: "u", projectId: badId }) },
+    { name: "sx_link_credential", buildArgs: (badId) => ({ credentialId: badId, projectId: 1 }) },
+    { name: "sx_link_credential", buildArgs: (badId) => ({ credentialId: 11, projectId: badId }) },
+    { name: "sx_update_credential_link", buildArgs: (badId) => ({ credentialId: badId, projectId: 1, renewalHour: 8 }) },
+    { name: "sx_update_credential_link", buildArgs: (badId) => ({ credentialId: 11, projectId: badId, renewalHour: 8 }) },
+    { name: "sx_unlink_credential", buildArgs: (badId) => ({ credentialId: badId, projectId: 1 }) },
+    { name: "sx_unlink_credential", buildArgs: (badId) => ({ credentialId: 11, projectId: badId }) },
+    { name: "sx_record_expense", buildArgs: (badId) => ({ amount: 10, projectName: "Apple Developer", credentialId: badId }) },
+    { name: "sx_update_expense", buildArgs: (badId) => ({ id: badId, note: "x" }) },
+    { name: "sx_update_expense", buildArgs: (badId) => ({ id: 101, credentialId: badId }) },
+    { name: "sx_delete_expense", buildArgs: (badId) => ({ id: badId }) },
+    { name: "sx_record_refund", buildArgs: (badId) => ({ paymentId: badId, amount: 5 }) },
+    { name: "sx_update_refund", buildArgs: (badId) => ({ id: badId, amount: 5 }) },
+    { name: "sx_delete_refund", buildArgs: (badId) => ({ id: badId }) },
+    { name: "sx_record_income", buildArgs: (badId) => ({ amount: 10, projectName: "Apple Developer", credentialId: badId }) },
+    { name: "sx_update_income", buildArgs: (badId) => ({ id: badId, note: "x" }) },
+    { name: "sx_update_income", buildArgs: (badId) => ({ id: 201, credentialId: badId }) },
+    { name: "sx_delete_income", buildArgs: (badId) => ({ id: badId }) },
+    { name: "sx_record_income_reversal", buildArgs: (badId) => ({ incomeId: badId, amount: 5 }) },
+    { name: "sx_update_income_reversal", buildArgs: (badId) => ({ id: badId, amount: 5 }) },
+    { name: "sx_delete_income_reversal", buildArgs: (badId) => ({ id: badId }) },
+    { name: "sx_rename_tag", buildArgs: (badId) => ({ id: badId, name: "NewTag" }) },
+    { name: "sx_delete_tag", buildArgs: (badId) => ({ id: badId }) },
+    { name: "sx_update_slogan", buildArgs: (badId) => ({ id: badId, text: "NewSlogan" }) },
+    { name: "sx_delete_slogan", buildArgs: (badId) => ({ id: badId }) }
+  ];
+
+  let rpcId = 2400;
+  for (const spec of invalidCalls) {
+    for (const badId of badIds) {
+      const res = await callTool(rpcId++, spec.name, spec.buildArgs(badId));
+      assert.equal(
+        res.isError,
+        true,
+        `Expected ${spec.name} to reject invalid ID ${JSON.stringify(badId)} (${JSON.stringify(spec.buildArgs(badId))})`
+      );
+    }
+  }
+  assert.equal(
+    (await callTool(2900, "chaox_list_pending", { app: "sx" })).parsed!.totalCount,
+    0,
+    "Invalid ID calls must never enqueue anything into inbox"
+  );
+
+  // 5) Verify pendingRequestId is returned across ALL queued SX list overlays (projects, expenses+refunds, incomes+reversals, tags, slogans, credentials+links).
+  await callTool(2901, "sx_create_project", { name: "Overlay-Proj", requestId: "ov-proj" });
+  await callTool(2902, "sx_record_expense", { amount: 12, projectName: "Apple Developer", skipCredential: true, requestId: "ov-exp" });
+  await callTool(2903, "sx_record_refund", { paymentId: 101, amount: 10, requestId: "ov-ref" });
+  await callTool(2904, "sx_record_income", { amount: 50, projectName: "Apple Developer", skipCredential: true, requestId: "ov-inc" });
+  await callTool(2905, "sx_record_income_reversal", { incomeId: 201, amount: 20, requestId: "ov-rev" });
+  await callTool(2906, "sx_create_tag", { name: "OverlayTag", requestId: "ov-tag" });
+  await callTool(2907, "sx_create_slogan", { text: "新口号", textEn: "New Slogan", requestId: "ov-slo" });
+  await callTool(2908, "sx_update_credential_link", { credentialId: 11, projectId: 1, renewalHour: 11, requestId: "ov-link" });
+
+  const ovProjects = (await callTool(2910, "sx_list_projects", {})).parsed!.items as Array<Record<string, unknown>>;
+  assert.equal(ovProjects.find((p) => p.name === "Overlay-Proj")?.pendingRequestId, "ov-proj");
+
+  const ovExpenses = (await callTool(2911, "sx_list_expenses", {})).parsed!.items as Array<Record<string, unknown>>;
+  assert.equal(ovExpenses.find((e) => e.id === -1)?.pendingRequestId, "ov-exp");
+  const ovExp101 = ovExpenses.find((e) => e.id === 101)!;
+  assert.equal(((ovExp101.refunds as Array<Record<string, unknown>>)[0]).pendingRequestId, "ov-ref");
+
+  const ovIncomes = (await callTool(2912, "sx_list_incomes", {})).parsed!.items as Array<Record<string, unknown>>;
+  assert.equal(ovIncomes.find((i) => i.id === -1)?.pendingRequestId, "ov-inc");
+  const ovInc201 = ovIncomes.find((i) => i.id === 201)!;
+  assert.equal(((ovInc201.reversals as Array<Record<string, unknown>>)[0]).pendingRequestId, "ov-rev");
+
+  const ovTags = (await callTool(2913, "sx_list_tags", {})).parsed!.items as Array<Record<string, unknown>>;
+  assert.equal(ovTags.find((tag) => tag.name === "OverlayTag")?.pendingRequestId, "ov-tag");
+
+  const ovSlogans = (await callTool(2914, "sx_list_slogans", {})).parsed!.items as Array<Record<string, unknown>>;
+  assert.equal(ovSlogans.find((s) => s.text === "新口号")?.pendingRequestId, "ov-slo");
+  assert.equal(ovSlogans.find((s) => s.text === "New Slogan")?.pendingRequestId, "ov-slo");
+
+  const ovCreds = (await callTool(2915, "sx_list_credentials", {})).parsed!.items as Array<Record<string, unknown>>;
+  const ovCred11 = ovCreds.find((c) => c.id === 11)!;
+  assert.equal(ovCred11.pendingRequestId, "ov-link");
+  assert.equal(((ovCred11.links as Array<Record<string, unknown>>)[0]).pendingRequestId, "ov-link");
+});
+
+test("SX pending-project dependency overlay, deleteProject guards, queued rename cascade, and chaox_cancel_pending warnings", async () => {
+  const env = makeEnv();
+
+  const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await callJson(env, "/mcp", {
+      method: "POST",
+      body: { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }
+    });
+    assert.equal(res.status, 200);
+    const result = res.data.result as { isError?: boolean; content: Array<{ text: string }> };
+    const text = result.content[0].text;
+    return {
+      isError: Boolean(result.isError),
+      text,
+      parsed: result.isError ? null : (JSON.parse(text) as Record<string, unknown>)
+    };
+  };
+
+  await callJson(env, "/sync/sx/snapshot", {
+    method: "PUT",
+    body: {
+      bundleId: "ai.chaox.sx",
+      appVersion: "1.4.0",
+      permission: "readWrite",
+      policy: {
+        allowRead: true,
+        allowCreate: true,
+        allowUpdate: true,
+        allowDelete: true,
+        allowedDomains: ["projects", "expenses", "incomes", "tags", "slogans", "credentials"],
+        consentAcknowledged: true
+      },
+      capabilities: ["projects", "expenses", "incomes", "tags", "slogans", "credentials"],
+      catalog: {
+        summaryCurrency: "USD",
+        supportedCurrencies: ["CNY", "USD"],
+        timeZoneIdentifier: "Asia/Shanghai",
+        projects: [
+          { id: 1, name: "Occupied", currency: "USD", supportsExpense: true, supportsIncome: true },
+          { id: 2, name: "EmptyBucket", currency: "USD", supportsExpense: true, supportsIncome: true }
+        ],
+        tags: []
+      },
+      datasets: {
+        projects: [
+          {
+            id: 1,
+            name: "Occupied",
+            price: 99,
+            currency: "USD",
+            cycle: "yearly",
+            priceType: "fixed",
+            projectType: "autoRenew",
+            cashFlowSides: "both",
+            supportsExpense: true,
+            supportsIncome: true,
+            startDate: "2025-01-01T00:00:00Z",
+            endDate: null,
+            isAutoRenew: true,
+            notes: "",
+            expenseCount: 1,
+            incomeCount: 1,
+            credentialLinkCount: 1,
+            deletable: false
+          },
+          {
+            id: 2,
+            name: "EmptyBucket",
+            price: 0,
+            currency: "USD",
+            cycle: "irregular",
+            priceType: "floating",
+            projectType: "nonRenewal",
+            cashFlowSides: "both",
+            supportsExpense: true,
+            supportsIncome: true,
+            startDate: "2025-01-01T00:00:00Z",
+            endDate: null,
+            isAutoRenew: false,
+            notes: "",
+            expenseCount: 0,
+            incomeCount: 0,
+            credentialLinkCount: 0,
+            deletable: true
+          }
+        ],
+        expenses: [
+          {
+            id: 101,
+            projectId: 1,
+            projectName: "Occupied",
+            amount: 99,
+            netAmount: 99,
+            refundTotal: 0,
+            currency: "USD",
+            tags: [],
+            notes: "Initial",
+            paidAt: "2026-12-01T04:00:00Z",
+            refunds: []
+          }
+        ],
+        incomes: [
+          {
+            id: 201,
+            projectId: 1,
+            projectName: "Occupied",
+            amount: 500,
+            netAmount: 500,
+            reversalTotal: 0,
+            currency: "USD",
+            tags: [],
+            notes: "Payout",
+            receivedAt: "2026-12-01T04:00:00Z",
+            reversals: []
+          }
+        ],
+        credentials: [
+          {
+            id: 11,
+            username: "ops@occupied.dev",
+            type: "Login",
+            website: "occupied.dev",
+            issuer: "Occupied",
+            category: "login",
+            email: "",
+            phone: "",
+            additionalWebsites: [],
+            isPinned: false,
+            expiresAt: null,
+            updatedAt: "2026-12-01T00:00:00Z",
+            createdAt: "2025-01-01T00:00:00Z",
+            linkCount: 1,
+            links: [
+              {
+                projectId: 1,
+                projectName: "Occupied",
+                projectType: "autoRenew",
+                startDate: "2025-01-01T00:00:00Z",
+                hasStartDate: true,
+                endDate: null,
+                isAutoRenew: true,
+                nextRenewalDate: "2027-01-01T00:00:00Z",
+                effectiveNextRenewalDate: "2027-01-01T00:00:00Z",
+                renewalHour: 9,
+                renewalWeekdays: 127
+              }
+            ]
+          }
+        ]
+      }
+    }
+  });
+
+  // 1) Exact repro: queued create_project + queued create_credential(projectName)
+  // -> listProjects shows credentialLinkCount=1, deletable=false; deleteProject(pendingRequestId) blocked until credential cancelled.
+  assert.equal(
+    (await callTool(3001, "sx_create_project", { name: "TempSaaS", requestId: "req-proj-temp" })).isError,
+    false
+  );
+  assert.equal(
+    (
+      await callTool(3002, "sx_create_credential", {
+        username: "u@tempsaas.io",
+        projectName: "TempSaaS",
+        requestId: "req-cred-temp"
+      })
+    ).isError,
+    false
+  );
+
+  const projList1 = (await callTool(3003, "sx_list_projects", {})).parsed!.items as Array<Record<string, unknown>>;
+  const tempSaaS1 = projList1.find((p) => p.pendingRequestId === "req-proj-temp")!;
+  assert.equal(tempSaaS1.credentialLinkCount, 1);
+  assert.equal(tempSaaS1.deletable, false);
+
+  const blockedQueuedDelete = await callTool(3004, "sx_delete_project", { pendingRequestId: "req-proj-temp" });
+  assert.equal(blockedQueuedDelete.isError, true);
+  assert.match(blockedQueuedDelete.text, /TempSaaS/);
+  assert.match(blockedQueuedDelete.text, /req-cred-temp \(create_credential\)/);
+  assert.match(blockedQueuedDelete.text, /chaox_cancel_pending/);
+
+  // After cancelling the dependent credential, counts drop to 0, deletable becomes true, and deleteProject succeeds.
+  assert.equal(
+    (await callTool(3005, "sx_delete_credential", { pendingRequestId: "req-cred-temp" })).isError,
+    false
+  );
+  const projList2 = (await callTool(3006, "sx_list_projects", {})).parsed!.items as Array<Record<string, unknown>>;
+  const tempSaaS2 = projList2.find((p) => p.pendingRequestId === "req-proj-temp")!;
+  assert.equal(tempSaaS2.credentialLinkCount, 0);
+  assert.equal(tempSaaS2.deletable, true);
+
+  const allowedQueuedDelete = await callTool(3007, "sx_delete_project", { pendingRequestId: "req-proj-temp" });
+  assert.equal(allowedQueuedDelete.isError, false);
+  assert.equal(allowedQueuedDelete.parsed!.cancelledPending, true);
+
+  // 2) Committed empty project + pending link_credential (with duplicate idempotency), unlink_credential,
+  // create_credential, record_expense, record_income, update_expense move, delete_income, delete_credential, delete_expense.
+  await callTool(3010, "sx_link_credential", { credentialId: 11, projectId: 2, requestId: "req-link-1" });
+  await callTool(3011, "sx_link_credential", { credentialId: 11, projectId: 2, requestId: "req-link-2" });
+  await callTool(3012, "sx_link_credential", { credentialId: 11, projectId: 1, requestId: "req-link-existing" });
+
+  const projList3 = (await callTool(3013, "sx_list_projects", {})).parsed!.items as Array<Record<string, unknown>>;
+  const occupied3 = projList3.find((p) => p.id === 1)!;
+  const empty3 = projList3.find((p) => p.id === 2)!;
+  assert.equal(occupied3.credentialLinkCount, 1, "Re-linking existing committed pair must not double-count");
+  assert.equal(empty3.credentialLinkCount, 1, "Duplicate pending link_credential must not double-count");
+  assert.equal(empty3.deletable, false);
+
+  const blockedEmptyDel1 = await callTool(3014, "sx_delete_project", { id: 2 });
+  assert.equal(blockedEmptyDel1.isError, true);
+  assert.match(blockedEmptyDel1.text, /1 credential link\(s\)/);
+  assert.match(blockedEmptyDel1.text, /req-link-1 \(link_credential\)/);
+  assert.match(blockedEmptyDel1.text, /req-link-2 \(link_credential\)/);
+
+  // Unlinking brings EmptyBucket back to 0 links and deletable=true.
+  await callTool(3015, "sx_unlink_credential", { credentialId: 11, projectId: 2, requestId: "req-unlink-2" });
+  const projList4 = (await callTool(3016, "sx_list_projects", {})).parsed!.items as Array<Record<string, unknown>>;
+  const empty4 = projList4.find((p) => p.id === 2)!;
+  assert.equal(empty4.credentialLinkCount, 0);
+  assert.equal(empty4.deletable, true);
+
+  // Add pending create_credential, record_expense, record_income onto EmptyBucket.
+  await callTool(3017, "sx_create_credential", { username: "c2@empty.dev", projectId: 2, requestId: "req-cc-2" });
+  await callTool(3018, "sx_record_expense", {
+    amount: 15,
+    projectName: "EmptyBucket",
+    skipCredential: true,
+    requestId: "req-exp-2"
+  });
+  await callTool(3019, "sx_record_income", {
+    amount: 40,
+    projectName: "EmptyBucket",
+    skipCredential: true,
+    requestId: "req-inc-2"
+  });
+
+  const projList5 = (await callTool(3020, "sx_list_projects", {})).parsed!.items as Array<Record<string, unknown>>;
+  const empty5 = projList5.find((p) => p.id === 2)!;
+  assert.equal(empty5.expenseCount, 1);
+  assert.equal(empty5.incomeCount, 1);
+  assert.equal(empty5.credentialLinkCount, 1);
+  assert.equal(empty5.deletable, false);
+
+  const blockedEmptyDel2 = await callTool(3021, "sx_delete_project", { id: 2 });
+  assert.equal(blockedEmptyDel2.isError, true);
+  assert.match(blockedEmptyDel2.text, /req-cc-2 \(create_credential\)/);
+  assert.match(blockedEmptyDel2.text, /req-exp-2 \(record_expense\)/);
+  assert.match(blockedEmptyDel2.text, /req-inc-2 \(record_income\)/);
+
+  await callTool(3022, "chaox_cancel_pending", { requestId: "req-cc-2" });
+  await callTool(3023, "chaox_cancel_pending", { requestId: "req-exp-2" });
+  await callTool(3024, "chaox_cancel_pending", { requestId: "req-inc-2" });
+
+  // Move expense #101 from Occupied -> EmptyBucket, delete income #201, delete credential #11
+  // -> Occupied becomes 0/0/0 deletable=true; EmptyBucket becomes 1/0/0 deletable=false.
+  await callTool(3025, "sx_update_expense", { id: 101, projectName: "EmptyBucket", requestId: "req-move-exp" });
+  await callTool(3026, "sx_delete_income", { id: 201, requestId: "req-del-inc" });
+  await callTool(3027, "sx_delete_credential", { id: 11, requestId: "req-del-cred" });
+
+  const projList6 = (await callTool(3028, "sx_list_projects", {})).parsed!.items as Array<Record<string, unknown>>;
+  const occupied6 = projList6.find((p) => p.id === 1)!;
+  const empty6 = projList6.find((p) => p.id === 2)!;
+  assert.equal(occupied6.expenseCount, 0);
+  assert.equal(occupied6.incomeCount, 0);
+  assert.equal(occupied6.credentialLinkCount, 0);
+  assert.equal(occupied6.deletable, true);
+  assert.equal(empty6.expenseCount, 1);
+  assert.equal(empty6.deletable, false);
+
+  const blockedMovedDel = await callTool(3029, "sx_delete_project", { id: 2 });
+  assert.equal(blockedMovedDel.isError, true);
+  assert.match(blockedMovedDel.text, /req-move-exp \(update_expense\)/);
+
+  // Deleting expense #101 frees EmptyBucket so deleteProject(id: 2) succeeds.
+  await callTool(3030, "sx_delete_expense", { id: 101, requestId: "req-del-moved-exp" });
+  const allowedEmptyDel = await callTool(3031, "sx_delete_project", { id: 2, requestId: "req-del-proj-2" });
+  assert.equal(allowedEmptyDel.isError, false);
+  assert.equal(allowedEmptyDel.parsed!.queued, true);
+
+  // Clear pending queue before next section.
+  for (const rid of [
+    "req-link-1",
+    "req-link-2",
+    "req-link-existing",
+    "req-unlink-2",
+    "req-move-exp",
+    "req-del-inc",
+    "req-del-cred",
+    "req-del-moved-exp",
+    "req-del-proj-2"
+  ]) {
+    await callTool(3040, "chaox_cancel_pending", { requestId: rid });
+  }
+
+  // 3) Rename queued create_project via sx_update_project(pendingRequestId) cascades projectName onto dependents.
+  await callTool(3050, "sx_create_project", {
+    name: "OldQueuedProj",
+    cashFlowSides: "both",
+    requestId: "req-rename-proj"
+  });
+  await callTool(3051, "sx_create_credential", {
+    username: "u@old.dev",
+    projectName: "oldqueuedproj",
+    requestId: "req-rename-cred"
+  });
+  await callTool(3052, "sx_record_expense", {
+    amount: 33,
+    projectName: "OldQueuedProj",
+    requestId: "req-rename-exp"
+  });
+  await callTool(3053, "sx_record_income", {
+    amount: 44,
+    projectName: "OldQueuedProj",
+    requestId: "req-rename-inc"
+  });
+
+  const renamed = await callTool(3054, "sx_update_project", {
+    pendingRequestId: "req-rename-proj",
+    name: "NewQueuedProj"
+  });
+  assert.equal(renamed.isError, false);
+  assert.equal(renamed.parsed!.updatedPending, true);
+  assert.deepEqual(renamed.parsed!.cascadedPendingRequestIds, [
+    "req-rename-cred",
+    "req-rename-exp",
+    "req-rename-inc"
+  ]);
+
+  const credsAfterRename = (await callTool(3055, "sx_list_credentials", {})).parsed!.items as Array<
+    Record<string, unknown>
+  >;
+  const renamedCred = credsAfterRename.find((c) => c.pendingRequestId === "req-rename-cred")!;
+  assert.equal(((renamedCred.links as Array<Record<string, unknown>>)[0]).projectName, "NewQueuedProj");
+
+  const expsAfterRename = (await callTool(3056, "sx_list_expenses", {})).parsed!.items as Array<
+    Record<string, unknown>
+  >;
+  assert.equal(
+    expsAfterRename.find((e) => e.pendingRequestId === "req-rename-exp")?.projectName,
+    "NewQueuedProj"
+  );
+
+  const incsAfterRename = (await callTool(3057, "sx_list_incomes", {})).parsed!.items as Array<
+    Record<string, unknown>
+  >;
+  assert.equal(
+    incsAfterRename.find((i) => i.pendingRequestId === "req-rename-inc")?.projectName,
+    "NewQueuedProj"
+  );
+
+  const projectsAfterRename = (await callTool(3058, "sx_list_projects", {})).parsed!.items as Array<
+    Record<string, unknown>
+  >;
+  const renamedProjRow = projectsAfterRename.find((p) => p.pendingRequestId === "req-rename-proj")!;
+  assert.equal(renamedProjRow.name, "NewQueuedProj");
+  assert.equal(renamedProjRow.expenseCount, 1);
+  assert.equal(renamedProjRow.incomeCount, 1);
+  assert.equal(renamedProjRow.credentialLinkCount, 1);
+  assert.equal(renamedProjRow.deletable, false);
+
+  // 4) chaox_cancel_pending escape hatch cancels queued create_project and returns warnings + dependentPendingRequestIds.
+  const cancelledWithDeps = await callTool(3059, "chaox_cancel_pending", { requestId: "req-rename-proj" });
+  assert.equal(cancelledWithDeps.isError, false);
+  assert.equal(cancelledWithDeps.parsed!.cancelled, true);
+  assert.deepEqual(cancelledWithDeps.parsed!.dependentPendingRequestIds, [
+    "req-rename-cred",
+    "req-rename-exp",
+    "req-rename-inc"
+  ]);
+  const warnings = cancelledWithDeps.parsed!.warnings as string[];
+  assert.ok(Array.isArray(warnings) && warnings.length === 1);
+  assert.match(warnings[0], /NewQueuedProj/);
+  assert.match(warnings[0], /fail on iOS sync/i);
+
+  // Cancelling a standalone queued create_project emits no warnings.
+  await callTool(3060, "sx_create_project", { name: "StandaloneTemp", requestId: "req-standalone-proj" });
+  const cancelledNoDeps = await callTool(3061, "chaox_cancel_pending", { requestId: "req-standalone-proj" });
+  assert.equal(cancelledNoDeps.isError, false);
+  assert.equal(cancelledNoDeps.parsed!.warnings, undefined);
+  assert.equal(cancelledNoDeps.parsed!.dependentPendingRequestIds, undefined);
+
+  // 5) listProjects only requires "projects" read domain (does not assert credentials/expenses/incomes read domain).
+  await callJson(env, "/sync/sx/snapshot", {
+    method: "PUT",
+    body: {
+      bundleId: "ai.chaox.sx",
+      appVersion: "1.4.0",
+      permission: "readOnly",
+      policy: {
+        allowRead: true,
+        allowCreate: false,
+        allowUpdate: false,
+        allowDelete: false,
+        allowedDomains: ["projects"],
+        consentAcknowledged: true
+      },
+      capabilities: ["projects"]
+    }
+  });
+  const projectsOnlyRead = await callTool(3062, "sx_list_projects", {});
+  assert.equal(projectsOnlyRead.isError, false);
 });

@@ -1,8 +1,13 @@
 import {
   DEFAULT_PREFERENCES_MARKDOWN
 } from "./guide.js";
-import { BxOperations } from "./store-bx.js";
+import {
+  BxOperations,
+  deriveBxHeadline,
+  extractBxInlineNote
+} from "./store-bx.js";
 import { CsteixOperations } from "./store-csteix.js";
+import { XyzOperations } from "./store-xyz.js";
 import {
   AppDatasetChunkRow,
   AppDatasetRow,
@@ -24,7 +29,7 @@ import {
   VALID_APPS,
   VALID_PERMISSIONS
 } from "./store-helpers.js";
-import { SxOperations } from "./store-sx.js";
+import { findPendingProjectNameDependents, SxOperations } from "./store-sx.js";
 import {
   AgentAppID,
   BxCatalog,
@@ -85,6 +90,8 @@ const OP_DOMAIN_MAP: Record<string, string> = {
   update_toilet: "toilet",
   delete_toilet: "toilet",
   add_workout_exercise: "workouts",
+  set_workout_exercises: "workouts",
+  record_workout_exercises: "workouts",
   update_workout_exercise: "workouts",
   delete_workout_exercise: "workouts",
   reorder_workout_exercises: "workouts",
@@ -92,12 +99,20 @@ const OP_DOMAIN_MAP: Record<string, string> = {
   create_wuxu: "wuxu",
   update_wuxu: "wuxu",
   delete_wuxu: "wuxu",
-  restore_wuxu: "wuxu"
+  restore_wuxu: "wuxu",
+  update_book: "books",
+  delete_book: "books",
+  create_highlight: "highlights",
+  update_highlight: "highlights",
+  delete_highlight: "highlights",
+  create_bookmark: "bookmarks",
+  update_bookmark: "bookmarks",
+  delete_bookmark: "bookmarks"
 };
 
 function opKindForPermission(op: string): "create" | "update" | "delete" {
   if (op.startsWith("delete_") || op.startsWith("unlink_")) return "delete";
-  if (op.startsWith("update_") || op.startsWith("rename_") || op.startsWith("reorder_")) return "update";
+  if (op.startsWith("update_") || op.startsWith("rename_") || op.startsWith("reorder_") || op.startsWith("set_")) return "update";
   return "create";
 }
 
@@ -139,6 +154,7 @@ export class ExchangeStore {
   readonly bx: BxOperations;
   readonly sx: SxOperations;
   readonly csteix: CsteixOperations;
+  readonly xyz: XyzOperations;
   private readonly backendMode: string;
   private readonly defaultClient: string;
   private readonly datasetChunkMaxBytes: number;
@@ -162,6 +178,7 @@ export class ExchangeStore {
     this.bx = new BxOperations(this);
     this.sx = new SxOperations(this);
     this.csteix = new CsteixOperations(this);
+    this.xyz = new XyzOperations(this);
   }
 
   getDatabase(): SqlDatabase {
@@ -506,7 +523,7 @@ export class ExchangeStore {
       })
     ]);
 
-    const pendingCounts: Record<string, number> = { sx: 0, bx: 0, csteix: 0 };
+    const pendingCounts: Record<string, number> = { sx: 0, bx: 0, csteix: 0, xyz: 0 };
     for (const row of inboxCountsRes.results) {
       pendingCounts[row.app] = Number(row.cnt ?? 0);
     }
@@ -561,14 +578,15 @@ export class ExchangeStore {
 
     const visiblePendingInbox: Record<string, number> = allowedAppSet
       ? Object.fromEntries(
-          (["sx", "bx", "csteix"] as const)
+          (["sx", "bx", "csteix", "xyz"] as const)
             .filter((app) => allowedAppSet.has(app))
             .map((app) => [app, pendingCounts[app]])
         )
       : {
           sx: pendingCounts.sx,
           bx: pendingCounts.bx,
-          csteix: pendingCounts.csteix
+          csteix: pendingCounts.csteix,
+          xyz: pendingCounts.xyz
         };
 
     const hasCustomPreferences = prefs.updatedAt !== null;
@@ -669,7 +687,7 @@ export class ExchangeStore {
         "Omitting tags on create inherits the project's latest tags; passing [] explicitly clears tags.",
         "Write tools use 'note' (singular) for expense/income/refund memos, while list responses return 'notes' (plural).",
         "Ask for the payment time or defer the write when the hour is unknown. A bare date records local midnight.",
-        "sx_update_expense applies partial patches in FIFO order on device: omitted fields stay unchanged, and queued creates (id: -1) can be edited/cancelled directly via pendingRequestId.",
+        "sx_update_expense, sx_update_income, sx_update_project, and sx_update_credential (and their delete tools) apply partial patches in FIFO order on device: omitted fields stay unchanged, and queued creates (id: -1) must be edited/cancelled via pendingRequestId — never pass id: -1 (non-positive IDs are strictly rejected).",
         "Credential binding rule (when 'credentials' scope is enabled): 1 linked credential -> server auto-binds; multiple -> server returns queued=false with credentialSelectionRequired=true and credentialCandidates so you MUST ask the user to choose (or pass skipCredential=true); 0 -> leaves blank and NEVER auto-creates a credential. Responses always include credentialId (or null)."
       ]
     };
@@ -953,7 +971,25 @@ export class ExchangeStore {
     const committedDay: BxDaySummary | null = rawDay
       ? {
           ...rawDay,
-          ...(allowFood ? {} : { totalCalories: 0, unknownCaloriesCount: 0, mealCount: 0, meals: [] }),
+          ...(allowFood
+            ? Array.isArray(rawDay.meals)
+              ? {
+                  meals: rawDay.meals.map((meal) => {
+                    const name = typeof meal.name === "string" ? meal.name : "";
+                    const rawNote = typeof meal.note === "string" ? meal.note : null;
+                    const headline =
+                      typeof meal.headline === "string" && meal.headline.trim()
+                        ? meal.headline.trim()
+                        : deriveBxHeadline(name, rawNote);
+                    return {
+                      ...meal,
+                      headline,
+                      note: extractBxInlineNote(name, rawNote)
+                    };
+                  })
+                }
+              : {}
+            : { totalCalories: 0, unknownCaloriesCount: 0, mealCount: 0, meals: [] }),
           ...(allowSkin ? {} : { skinCount: 0 }),
           ...(allowToilet ? {} : { bowelCount: 0, urinationCount: 0, toiletCount: 0 })
         }
@@ -1285,12 +1321,41 @@ export class ExchangeStore {
       app === "sx"
         ? sanitizeSxPendingPayload(rawCancelledPayload, isSxCredentialsAllowed(state))
         : rawCancelledPayload;
+
+    let warnings: string[] | undefined;
+    let dependentPendingRequestIds: string[] | undefined;
+    if (app === "sx" && row.op === "create_project") {
+      const cancelledProjectName =
+        typeof rawCancelledPayload.name === "string" ? rawCancelledPayload.name.trim() : "";
+      if (cancelledProjectName) {
+        const remainingPending = await this.listPendingEnvelopes("sx");
+        const allowedDomains = state ? parsePolicyFromRow(state).allowedDomains : null;
+        const dependents = findPendingProjectNameDependents(
+          remainingPending,
+          cancelledProjectName,
+          cleanId
+        ).filter((env) => {
+          if (!allowedDomains) return true;
+          const domain = OP_DOMAIN_MAP[env.op];
+          return !domain || allowedDomains.includes(domain);
+        });
+        if (dependents.length > 0) {
+          dependentPendingRequestIds = dependents.map((env) => env.requestId);
+          const depSummary = dependents.map((env) => `${env.requestId} (${env.op})`).join(", ");
+          warnings = [
+            `Cancelled queued SX project '${cancelledProjectName}', but ${dependents.length} remaining pending request(s) still reference it: ${depSummary}. Those queued requests will fail on iOS sync unless also cancelled or updated.`
+          ];
+        }
+      }
+    }
+
     return {
       cancelled: true,
       app,
       op: row.op,
       requestId: cleanId,
-      cancelledPayload
+      cancelledPayload,
+      ...(warnings ? { warnings, dependentPendingRequestIds } : {})
     };
   }
 
@@ -1323,7 +1388,7 @@ export class ExchangeStore {
   async getBriefing(options: { date?: string; apps?: string[] } = {}): Promise<Record<string, unknown>> {
     const requestedApps: AgentAppID[] = options.apps?.length
       ? Array.from(new Set(options.apps.map((a) => ExchangeStore.parseAppId(a))))
-      : ["sx", "bx", "csteix"];
+      : ["sx", "bx", "csteix", "xyz"];
 
     const [stateRowsRes, inboxCountsRes, prefs] = await Promise.all([
       this.db.prepare("SELECT * FROM app_state").all<AppStateRow>(),
@@ -1336,7 +1401,7 @@ export class ExchangeStore {
     for (const row of stateRowsRes.results) {
       this.appStateCache.set(row.app as AgentAppID, row);
     }
-    const pendingCounts: Record<string, number> = { sx: 0, bx: 0, csteix: 0 };
+    const pendingCounts: Record<string, number> = { sx: 0, bx: 0, csteix: 0, xyz: 0 };
     for (const row of inboxCountsRes.results) {
       pendingCounts[row.app] = Number(row.cnt ?? 0);
     }
@@ -1495,10 +1560,24 @@ export class ExchangeStore {
       };
     };
 
-    const [sxData, bxData, csteixData] = await Promise.all([
+    const buildXyzBriefing = async () => {
+      const row = stateByApp.get("xyz");
+      if (!row) return null;
+      const policy = parsePolicyFromRow(row);
+      if (row.permission === "disabled" || !policy.allowRead) {
+        return { enabled: false, reason: "read_disabled" };
+      }
+      return {
+        enabled: true,
+        ...(await this.xyz.getSummary())
+      };
+    };
+
+    const [sxData, bxData, csteixData, xyzData] = await Promise.all([
       requestedApps.includes("sx") ? buildSxBriefing() : Promise.resolve(null),
       requestedApps.includes("bx") ? buildBxBriefing() : Promise.resolve(null),
-      requestedApps.includes("csteix") ? buildCsteixBriefing() : Promise.resolve(null)
+      requestedApps.includes("csteix") ? buildCsteixBriefing() : Promise.resolve(null),
+      requestedApps.includes("xyz") ? buildXyzBriefing() : Promise.resolve(null)
     ]);
 
     return {
@@ -1509,7 +1588,8 @@ export class ExchangeStore {
       apps: appsStatus,
       ...(requestedApps.includes("sx") ? { sx: sxData } : {}),
       ...(requestedApps.includes("bx") ? { bx: bxData } : {}),
-      ...(requestedApps.includes("csteix") ? { csteix: csteixData } : {})
+      ...(requestedApps.includes("csteix") ? { csteix: csteixData } : {}),
+      ...(requestedApps.includes("xyz") ? { xyz: xyzData } : {})
     };
   }
 

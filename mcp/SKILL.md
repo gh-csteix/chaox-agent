@@ -1,11 +1,11 @@
 ---
 name: chaox-agent
-description: Log, query, update, and manage personal expenses, income, meals, skincare/medicine, sleep, workouts, toilet logs, CSTEIX read-only dwell/meditation/marks, and private daily Wuxu articles across SX, BX, and CSTEIX via CHAOX Agent Protocol v1.
+description: Log, query, update, and manage personal expenses, income, meals, skincare/medicine, sleep, workouts, toilet logs, CSTEIX read-only dwell/meditation/marks, private daily Wuxu articles, and XYZ books/highlights/thoughts/bookmarks/recents across SX, BX, CSTEIX, and XYZ via CHAOX Agent Protocol v1.
 ---
 
 # CHAOX Agent Skill
 
-Use the `chaox-agent` MCP server tools to read and manage permitted records for **SX (Spending X)**, **BX (Body X)**, and **CSTEIX (with private Wuxu articles)**.
+Use the `chaox-agent` MCP server tools to read and manage permitted records for **SX (Spending X)**, **BX (Body X)**, **CSTEIX (with private Wuxu articles)**, and **XYZ (bookshelf, reading marks & annotated Markdown documents)**.
 
 ## Privacy, Consent & Permission Rules
 
@@ -15,7 +15,8 @@ Use the `chaox-agent` MCP server tools to read and manage permitted records for 
 4. **BX Apple Health data is strictly read-only**: `bx_list_sleep` and workout timing/duration/energy/heart-rate frames in `bx_list_workouts` cannot be created, modified, or deleted via MCP. Full CRUD applies to food, skincare/medication, toilet logs, and workout annotations (exercise selection, equipment, sets, reps, weight kg, and `chosenType` when `canChooseType` is true). Skin lesion photos never leave the device.
 5. **CSTEIX read-only domains & opt-in places**: `dwell`, `meditation`, and `marks` (`csteix_get_summary`, `csteix_list_dwell`, `csteix_list_meditation`, `csteix_list_marks`) are strictly read-only snapshots from CSTEIX iOS. Place/location names are disabled by default and stripped unless the user explicitly enables the `places` scope.
 6. **CSTEIX Wuxu immediate server CRUD**: `csteix_create_wuxu`, `csteix_update_wuxu`, `csteix_delete_wuxu`, and `csteix_restore_wuxu` apply immediately to the user's BYOS server database and record immediate `applied` receipts (synced to CSTEIX iOS via `GET /sync/csteix/wuxu`). Soft-deleted articles remain restorable for 30 days.
-7. **Async server inbox for SX & BX**: SX and BX mutations enqueue into the server `inbox` and apply on-device when SX or BX opens or syncs. Report clearly whether a change is queued vs confirmed by receipt.
+7. **Async server inbox for SX, BX & XYZ**: SX, BX, and XYZ mutations enqueue into the server `inbox` and apply on-device when the app opens or syncs. Report clearly whether a change is queued vs confirmed by receipt.
+8. **XYZ Books, Highlights, Bookmarks & Read-Only Recents**: `books`, `highlights`, and `bookmarks` cover books (EPUB/PDF/MOBI/FB2/TXT) and annotated Markdown documents (`xyz_get_summary`, `xyz_list_books`, `xyz_get_book`, `xyz_list_highlights`, `xyz_list_bookmarks`, `xyz_list_tags`, `xyz_update_book`, `xyz_delete_book`, `xyz_create_highlight`, `xyz_update_highlight`, `xyz_delete_highlight`, `xyz_create_bookmark`, `xyz_update_bookmark`, `xyz_delete_bookmark`, plus `chaox://xyz/book/{bookId}`). `recents` (`xyz_list_recents`) is strictly read-only. Deleting an XYZ book record removes only library metadata/annotations, never source files on disk.
 
 ## Cross-App & CRUD Workflows
 
@@ -25,7 +26,8 @@ Use the `chaox-agent` MCP server tools to read and manage permitted records for 
 - **List Aggregates**: `sx_list_expenses`, `sx_list_incomes`, `bx_list_food`, and `bx_list_workouts` return pre-pagination `aggregates` over all matching records.
 - **Meal Photo + Expense**: Use payment time for `sx_record_expense` and eating time for `bx_record_food`. Verify each independently and ask for missing times before submitting the affected write. Use a shared `requestId` prefix for related writes and label estimated calories.
 - **Edit or Delete Records**: Call `sx_list_*`, `bx_list_*`, or `csteix_list_wuxu` first to obtain exact IDs (`number` or `pendingRequestId` for SX, `UUID` or `pending:<requestId>` for BX, `id`/`slug` + `revision` for CSTEIX Wuxu), confirm destructive deletes if requested or ambiguous, then invoke `update_*` or `delete_*`.
-- **Workout Annotations**: Inspect workouts with `bx_list_workouts` and look up exercise keys/equipment with `bx_list_exercises`, then use `bx_add_workout_exercise`, `bx_update_workout_exercise`, `bx_reorder_workout_exercises`, `bx_delete_workout_exercise`, or `bx_update_workout_type`.
+- **Workouts & Batch Logging**: Inspect workouts with `bx_list_workouts` and look up exercise keys/equipment with `bx_list_exercises`. Target workouts directly via `workoutId: "latest"` or `workoutDate: "YYYY-MM-DD"`. Pass `setsText` shorthand (e.g. `"60kg 8x3"`) or structured `setGroups` on `bx_add_workout_exercise` and `bx_update_workout_exercise`, or use `bx_set_workout_exercises` (with multiline `text` or an `exercises` array, and `replace: true|false`) to write a full session in one call; use `bx_reorder_workout_exercises`, `bx_delete_workout_exercise`, or `bx_update_workout_type` as needed.
+- **BX Text Fields (`name` vs `note`)**: BX allows `name <= 2000` and `note <= 4000` chars on food and skincare/medication logs (and `note <= 4000` on toilet logs). Keep a concise one-line title in `name` (used as the dashboard headline), and place multimodal scene identification, ingredient weights, order provenance, estimated calorie ranges (e.g. `区间 520-680 kcal`), and timing notes in optional `note` (`clearNote: true` clears `note` on update). `bx_list_food`, `bx_list_skin`, and `bx_get_summary` expose both distilled `headline` and `note`.
 - **Wuxu Articles**: Use lowercase kebab-case `slug`s, at least one dimension from `["chaos", "spacetime", "existence", "ix"]`, pure body Markdown in `bodyZh` (without the `# Title` header skeleton), verbatim user lines in `rawNotes`, `expectedRevision` on edits, and `appendBodyZh`/`appendRawNotes` for same-day continuations (also readable via `chaox://wuxu/{slug}`). Optionally distill `0–2` (default `[]`, max `4`) bilingual symmetric Stage Couplets (`couplets` / `appendCouplets`) only for timeless aphorisms worthy of the meditation stage — read `chaox://guide/wuxu-couplets` for PivotText symmetry math and CSTEIX terminology (`我求` = `IX`).
 
 ## Recording and Confirming Event Times

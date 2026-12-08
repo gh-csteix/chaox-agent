@@ -1,13 +1,20 @@
 export const SCHEMA_VERSION = "chaox-agent/v1";
 
-export type AgentAppID = "sx" | "bx" | "gx" | "csteix";
+export type AgentAppID = "sx" | "bx" | "gx" | "csteix" | "xyz";
 export type PermissionTier = "disabled" | "readOnly" | "appendOnly" | "readWrite";
 export type PermissionAction = "create" | "update" | "delete";
 
 export type BxDomain = "sleep" | "workouts" | "food" | "skin" | "toilet";
 export type SxDomain = "projects" | "expenses" | "incomes" | "tags" | "slogans" | "credentials";
+export type SxCredentialCategory = "login" | "apiKey" | "license" | "server" | "card" | "other";
 export type CsteixDomain = "wuxu" | "dwell" | "meditation" | "marks" | "places";
 export type CsteixDimension = "chaos" | "spacetime" | "existence" | "ix";
+export type XyzDomain = "books" | "highlights" | "bookmarks" | "recents";
+export type XyzBookStatus = "wantToRead" | "reading" | "finished";
+export type XyzBookFormat = "epub" | "pdf" | "mobi" | "fb2" | "txt" | "markdown";
+export type XyzHighlightColor = "yellow" | "blue" | "green" | "pink" | "purple";
+export type XyzHighlightStyle = "marker" | "underline" | "wave";
+export type XyzRecentKind = "book" | "markdown" | "document" | "folder";
 
 export type BxMealType = "breakfast" | "lunch" | "dinner" | "snack";
 export type BxSkinProduct = "sunscreen" | "moisturizer" | "bodyLotion" | "medicine" | "other";
@@ -114,6 +121,8 @@ export interface SxPeriodBucket {
   netTotal?: number;
   grossTotal?: number;
   recordCount?: number;
+  fxEstimatedCount?: number;
+  fxPendingCount?: number;
   [key: string]: unknown;
 }
 
@@ -150,6 +159,7 @@ export interface SxProjectRecord {
   createdAt?: string;
   updatedAt?: string;
   pendingStatus?: string;
+  pendingRequestId?: string;
 }
 
 export interface SxRefundRecord {
@@ -161,6 +171,7 @@ export interface SxRefundRecord {
   refundedAt: string;
   createdAt?: string;
   pendingStatus?: string;
+  pendingRequestId?: string;
 }
 
 export interface SxExpenseRecord {
@@ -181,6 +192,8 @@ export interface SxExpenseRecord {
   displayDate?: string;
   createdAt?: string;
   isAutoRecorded?: boolean;
+  fxState?: string | null;
+  fxRate?: number | null;
   refunds?: SxRefundRecord[];
   pendingStatus?: string;
   pendingRequestId?: string;
@@ -195,6 +208,7 @@ export interface SxReversalRecord {
   reversedAt: string;
   createdAt?: string;
   pendingStatus?: string;
+  pendingRequestId?: string;
 }
 
 export interface SxIncomeRecord {
@@ -212,6 +226,8 @@ export interface SxIncomeRecord {
   receivedAt: string;
   localDate?: string;
   createdAt?: string;
+  fxState?: string | null;
+  fxRate?: number | null;
   reversals?: SxReversalRecord[];
   pendingStatus?: string;
   pendingRequestId?: string;
@@ -220,13 +236,19 @@ export interface SxIncomeRecord {
 export interface SxCredentialLinkRecord {
   projectId: number;
   projectName: string;
+  projectType?: string;
   startDate: string;
   hasStartDate: boolean;
   endDate?: string | null;
   isAutoRenew: boolean;
   nextRenewalDate?: string | null;
+  effectiveNextRenewalDate?: string | null;
   renewalHour: number;
   renewalWeekdays: number;
+  status?: string;
+  isExpiringSoon?: boolean;
+  pendingStatus?: string;
+  pendingRequestId?: string;
 }
 
 export interface SxCredentialRecord {
@@ -235,6 +257,16 @@ export interface SxCredentialRecord {
   type: string;
   website: string;
   issuer: string;
+  category?: SxCredentialCategory | string;
+  email?: string;
+  phone?: string;
+  additionalWebsites?: string[];
+  isPinned?: boolean;
+  expiresAt?: string | null;
+  updatedAt?: string | null;
+  hasPassword?: boolean;
+  hasTotp?: boolean;
+  hasCustomFields?: boolean;
   createdAt?: string;
   linkCount: number;
   links: SxCredentialLinkRecord[];
@@ -249,6 +281,7 @@ export interface SxTagRecord {
   incomeCount: number;
   createdAt?: string;
   pendingStatus?: string;
+  pendingRequestId?: string;
 }
 
 export interface SxSloganRecord {
@@ -263,6 +296,7 @@ export interface SxSloganRecord {
   pairId?: string | null;
   createdAt?: string;
   pendingStatus?: string;
+  pendingRequestId?: string;
 }
 
 export interface BxCatalog {
@@ -312,6 +346,8 @@ export interface BxFoodRecord {
   eatenAt: string;
   meal: BxMealType;
   name: string;
+  headline?: string;
+  note?: string | null;
   calories?: number | null;
   updatedAt?: string;
   pendingStatus?: string;
@@ -323,6 +359,8 @@ export interface BxSkinRecord {
   appliedAt: string;
   product: BxSkinProduct;
   name: string;
+  headline?: string;
+  note?: string | null;
   updatedAt?: string;
   pendingStatus?: string;
   pendingRequestId?: string;
@@ -525,6 +563,87 @@ export interface CsteixMarkRecord {
   dimension?: string;
   page?: string;
   count?: number;
+  [key: string]: unknown;
+}
+
+export interface XyzBookProgress {
+  chapterIndex: number;
+  chapterFraction: number;
+  overallProgress: number;
+  percentInt?: number;
+  updatedAt?: string;
+}
+
+export interface XyzBookRecord {
+  bookID: string;
+  title: string;
+  author: string;
+  format: XyzBookFormat | string;
+  status: XyzBookStatus | string;
+  tags: string[];
+  progress: XyzBookProgress;
+  readingSeconds: number;
+  highlightCount: number;
+  thoughtCount: number;
+  bookmarkCount: number;
+  lastOpenedAt: string;
+  lastKnownPath?: string;
+  pendingStatus?: string;
+  pendingRequestId?: string;
+}
+
+export interface XyzHighlightRecord {
+  id: string;
+  bookID: string;
+  bookTitle?: string;
+  bookFormat?: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  startOffset: number;
+  endOffset: number;
+  selectedText: string;
+  note: string;
+  color: XyzHighlightColor | string;
+  style: XyzHighlightStyle | string;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+  pendingStatus?: string;
+  pendingRequestId?: string;
+}
+
+export interface XyzBookmarkRecord {
+  id: string;
+  bookID: string;
+  bookTitle?: string;
+  chapterIndex: number;
+  chapterTitle: string;
+  fraction: number;
+  snippet: string;
+  label: string;
+  createdAt: string;
+  pendingStatus?: string;
+  pendingRequestId?: string;
+}
+
+export interface XyzRecentRecord {
+  id: string;
+  name: string;
+  kind: XyzRecentKind | string;
+  format: string;
+  openedAt: string;
+  bookID?: string | null;
+  relativePath?: string | null;
+}
+
+export interface XyzCatalog {
+  generatedAt?: string;
+  timeZoneIdentifier?: string;
+  formats?: string[];
+  statuses?: string[];
+  highlightColors?: string[];
+  highlightStyles?: string[];
+  tags?: string[];
   [key: string]: unknown;
 }
 
