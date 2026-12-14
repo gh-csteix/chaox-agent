@@ -319,7 +319,51 @@ export interface BxDaySummary {
   bowelCount?: number;
   urinationCount?: number;
   toiletCount?: number;
+  activeEnergyKcal?: number | null;
+  restingEnergyKcal?: number | null;
+  totalBurnedKcal?: number | null;
+  netEnergyKcal?: number | null;
   [key: string]: unknown;
+}
+
+export interface BxMuscleGroupLoad {
+  muscleGroup: string;
+  load: number;
+  lastTrainedAt?: string | null;
+}
+
+export interface BxRestingMuscle {
+  muscle: string;
+  muscleGroup?: string | null;
+  area?: string | null;
+  hoursRemaining: number;
+}
+
+export interface BxMuscleRecoverySummary {
+  windowDays: number;
+  topTrainedGroups: BxMuscleGroupLoad[];
+  restingMuscles: BxRestingMuscle[];
+  suggestedAreas: string[];
+  readyMuscles: string[];
+}
+
+export interface BxLatestSleepSummary {
+  day: string;
+  start: string;
+  end: string;
+  asleepMinutes: number;
+  inBedMinutes?: number | null;
+  stagesMinutes: Record<string, number>;
+}
+
+export interface BxSleepSummary {
+  latestNight?: BxLatestSleepSummary | null;
+  averageAsleepMinutes7d?: number | null;
+  nightsCount7d: number;
+  latestRestingHeartRateBpm?: number | null;
+  latestRestingHeartRateAt?: string | null;
+  latestHeartRateVariabilityMs?: number | null;
+  latestHeartRateVariabilityAt?: string | null;
 }
 
 export interface BxSummaryBundle {
@@ -327,6 +371,8 @@ export interface BxSummaryBundle {
   timeZoneIdentifier?: string;
   days?: BxDaySummary[];
   today?: BxDaySummary;
+  muscleRecovery?: BxMuscleRecoverySummary | null;
+  sleep?: BxSleepSummary | null;
   [key: string]: unknown;
 }
 

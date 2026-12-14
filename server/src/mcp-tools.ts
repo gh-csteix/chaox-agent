@@ -83,7 +83,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "chaox_get_status",
     title: "CHAOX Exchange Status",
     description:
-      "Inspect connected CHAOX apps (sx/bx/csteix/xyz), user permission policies, uploaded dataset counts, pending server inbox counts, custom preferences flag, and recent or specific request receipts.",
+      "Inspect connected CHAOX apps (sx/bx/csteix/xyz), unconnectedApps within scope, user permission policies, sync staleness (staleHours/isStale) and onboarding/sync guidance, uploaded dataset counts, pending server inbox counts, custom preferences flag, and recent or specific request receipts.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
@@ -96,14 +96,25 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "chaox_get_briefing",
-    title: "CHAOX Cross-App Daily Briefing",
+    title: "CHAOX 3-Pillar Life Briefing",
     description:
-      "One-shot read across connected SX, BX, CSTEIX, and XYZ apps respecting all permission policies and domain allowlists. Returns custom user preferences, today & month SX financial optimistic totals + compact project/tag catalog, BX daily nutrition/skin/toilet totals + latest sleep + workouts on date, CSTEIX summary + latest Wuxu article, and XYZ reading summary + active books + recent documents.",
+      "One-shot daily or periodic (from..to) life briefing across connected Body (BX), Inner Core (CSTEIX), Cash Flow (SX), and Reading (XYZ) apps respecting all permission policies and domain allowlists. Aligns all pillars to a unified timeZoneIdentifier and effectiveDate/range, synthesizing 'pillars' (body, innerCore, cashFlow), 'missingApps', 'attention' (stale sync, stale summary, pending inbox), custom preferences, SX today/month + exact inRange optimistic totals & catalogs, BX daily nutrition/energy balance + bounded latest sleep + 7d sleep/RHR/HRV vitals + workouts/muscle recovery, date-scoped CSTEIX dwell/meditation/marks/Wuxu summary, and XYZ reading overview.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        date: { type: "string", description: "Optional local calendar date YYYY-MM-DD (defaults to today in each app's timezone)" },
+        date: {
+          type: "string",
+          description: "Optional single local calendar date YYYY-MM-DD (defaults to today in the unified device timezone; mutually exclusive with from/to)"
+        },
+        from: {
+          type: "string",
+          description: "Optional periodic range start date YYYY-MM-DD (mutually exclusive with date)"
+        },
+        to: {
+          type: "string",
+          description: "Optional periodic range end date YYYY-MM-DD (defaults to today when only 'from' is set; mutually exclusive with date)"
+        },
         apps: {
           type: "array",
           items: { type: "string", enum: ["sx", "bx", "csteix", "xyz"] },
@@ -136,6 +147,28 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ["requestId"],
       properties: {
         requestId: { type: "string", minLength: 1, description: "Queued requestId from tool output or chaox_list_pending" }
+      }
+    }
+  },
+  {
+    name: "chaox_dismiss_receipts",
+    title: "Dismiss Abnormal Receipts",
+    description:
+      "Dismiss stuck or resolved abnormal ('rejected' / 'failed') receipts without touching app records, snapshots, or pending inbox items. Never deletes 'applied' audit receipts. Optional 'app' and 'requestId' narrow which abnormal receipts are cleared.",
+    annotations: { destructiveHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: {
+          type: "string",
+          enum: ["sx", "bx", "csteix", "xyz"],
+          description: "Optional app filter (defaults to all permitted readable apps in scope)"
+        },
+        requestId: {
+          type: "string",
+          minLength: 1,
+          description: "Optional specific abnormal receipt requestId to dismiss"
+        }
       }
     }
   },
@@ -1226,12 +1259,12 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "bx_get_summary",
     title: "BX Body Summary",
     description:
-      "Read Body X (BX) 7-day rolling summary and catalog hints with optimistic overlay. Meal items surface glanceable 'headline' alongside full 'name' and optional 'note'. Never includes skin lesion photos.",
+      "Read Body X (BX) 7-day rolling summary and catalog hints with optimistic overlay, daily energy balance (activeEnergyKcal, restingEnergyKcal, totalBurnedKcal, netEnergyKcal when food is allowed), muscleRecovery (when workouts is allowed), 7-day sleep/RHR/HRV vitals (when sleep is allowed), and summaryStale flag. Meal items surface glanceable 'headline' alongside full 'name' and optional 'note'. Never includes skin lesion photos.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",
       properties: {
-        date: { type: "string", description: "Calendar date YYYY-MM-DD (defaults to today)" }
+        date: { type: "string", description: "Calendar date YYYY-MM-DD (defaults to today in BX timezone)" }
       }
     }
   },
@@ -1663,7 +1696,7 @@ const RAW_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "csteix_get_summary",
     title: "CSTEIX Summary",
     description:
-      "Read a combined CSTEIX overview across Wuxu articles (count, dimension breakdown, latest article) and strictly read-only dwell, meditation, and marks summaries according to allowedDomains.",
+      "Read a combined CSTEIX overview across Wuxu articles (count, dimension breakdown, latestArticle in range, and latestOverallArticle when filtered) and strictly read-only dwell, meditation, and marks summaries evaluated in CSTEIX's timeZoneIdentifier according to allowedDomains.",
     annotations: { readOnlyHint: true },
     inputSchema: {
       type: "object",

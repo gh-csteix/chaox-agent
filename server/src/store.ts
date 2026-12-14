@@ -12,6 +12,7 @@ import {
   AppDatasetChunkRow,
   AppDatasetRow,
   AppStateRow,
+  calendarDaysInclusive,
   ChunkedDatasetManifest,
   DEFAULT_DATASET_CHUNK_MAX_BYTES,
   InboxRow,
@@ -27,7 +28,8 @@ import {
   safeJsonParse,
   splitUtf8Chunks,
   VALID_APPS,
-  VALID_PERMISSIONS
+  VALID_PERMISSIONS,
+  validateCalendarDateKey
 } from "./store-helpers.js";
 import { findPendingProjectNameDependents, SxOperations } from "./store-sx.js";
 import {
@@ -148,6 +150,61 @@ function sanitizeSxPendingPayload(
   }
   const { credentialId: _cid, credentialName: _cname, ...rest } = payload;
   return rest;
+}
+
+const STALE_SYNC_THRESHOLD_HOURS = 24;
+const ACTIVE_CHAOX_APPS: readonly AgentAppID[] = ["sx", "bx", "csteix", "xyz"];
+
+const APP_PILLAR_META: Record<string, { pillar: string; label: string; displayName: string }> = {
+  bx: { pillar: "body", label: "Body (BX)", displayName: "BX" },
+  csteix: { pillar: "innerCore", label: "Inner Core (CSTEIX)", displayName: "CSTEIX" },
+  sx: { pillar: "cashFlow", label: "Cash Flow (SX)", displayName: "SX" },
+  xyz: { pillar: "reading", label: "Reading (XYZ)", displayName: "XYZ" }
+};
+
+function computeSyncStaleness(
+  lastSyncAt: string | null | undefined,
+  nowMs: number
+): { staleHours: number | null; isStale: boolean } {
+  if (!lastSyncAt) return { staleHours: null, isStale: false };
+  const syncMs = Date.parse(lastSyncAt);
+  if (Number.isNaN(syncMs)) return { staleHours: null, isStale: false };
+  const diffHours = Math.max(0, Math.round(((nowMs - syncMs) / 3_600_000) * 10) / 10);
+  return { staleHours: diffHours, isStale: diffHours >= STALE_SYNC_THRESHOLD_HOURS };
+}
+
+function extractTimeZoneFromAppRow(row: AppStateRow | undefined): string | undefined {
+  if (!row) return undefined;
+  const catalog = safeJsonParse<{ timeZoneIdentifier?: unknown }>(row.catalog_json);
+  if (typeof catalog?.timeZoneIdentifier === "string" && catalog.timeZoneIdentifier.trim()) {
+    return catalog.timeZoneIdentifier.trim();
+  }
+  const summary = safeJsonParse<{ timeZoneIdentifier?: unknown }>(row.summary_json);
+  if (typeof summary?.timeZoneIdentifier === "string" && summary.timeZoneIdentifier.trim()) {
+    return summary.timeZoneIdentifier.trim();
+  }
+  return undefined;
+}
+
+function buildAppActionGuidance(
+  app: AgentAppID,
+  reason: "not_connected" | "paused" | "read_disabled" | "stale_sync",
+  anyVisibleAppConnected: boolean,
+  staleHours?: number | null
+): string {
+  const name = APP_PILLAR_META[app]?.displayName ?? app.toUpperCase();
+  switch (reason) {
+    case "not_connected":
+      return anyVisibleAppConnected
+        ? `Open an already-connected CHAOX app -> Settings -> AI Assistant -> Copy App Client Config, then open ${name} -> Settings -> AI Assistant -> Paste Config.`
+        : `Open ${name} -> Settings -> AI Assistant and connect it to this CHAOX Agent server.`;
+    case "paused":
+      return `Open ${name} -> Settings -> AI Assistant and enable access (currently paused/disabled).`;
+    case "read_disabled":
+      return `Open ${name} -> Settings -> AI Assistant and enable Read permission.`;
+    case "stale_sync":
+      return `${name} last synced ${staleHours ?? "24+"}h ago. Open ${name} on your device to refresh snapshots and apply pending changes.`;
+  }
 }
 
 export class ExchangeStore {
@@ -534,6 +591,11 @@ export class ExchangeStore {
       countsByApp[ds.app][ds.domain] = ds.record_count;
     }
 
+    const nowMs = Date.now();
+    const visibleScopeApps: AgentAppID[] = allowedAppSet
+      ? ACTIVE_CHAOX_APPS.filter((app) => allowedAppSet.has(app))
+      : [...ACTIVE_CHAOX_APPS];
+
     const stateByApp = new Map<AgentAppID, AppStateRow>();
     const apps: Record<string, unknown> = {};
     let latestUpdate: string | null = null;
@@ -556,17 +618,65 @@ export class ExchangeStore {
       ) {
         datasetCounts.wuxu = activeWuxuCount;
       }
+      const lastSyncAt = row.last_sync_at ?? row.updated_at;
+      const { staleHours, isStale } = computeSyncStaleness(lastSyncAt, nowMs);
       apps[row.app] = {
         app: row.app,
+        pillar: APP_PILLAR_META[row.app]?.pillar ?? "other",
         bundleId: row.bundle_id,
         appVersion: row.app_version,
         permission: row.permission,
         policy,
         datasetCounts,
         capabilities: safeJsonParse<string[]>(row.capabilities_json) ?? [],
-        lastSyncAt: row.last_sync_at ?? row.updated_at,
+        lastSyncAt,
+        staleHours,
+        isStale,
         pendingInboxCount: pendingCounts[row.app] ?? 0
       };
+    }
+
+    const unconnectedApps = visibleScopeApps.filter((app) => !stateByApp.has(app));
+    const anyVisibleAppConnected = visibleScopeApps.some((app) => stateByApp.has(app));
+    const guidance: Array<{ app: AgentAppID; pillar: string; reason: string; action: string }> = [];
+    for (const app of visibleScopeApps) {
+      const pillar = APP_PILLAR_META[app]?.pillar ?? "other";
+      const row = stateByApp.get(app);
+      if (!row) {
+        guidance.push({
+          app,
+          pillar,
+          reason: "not_connected",
+          action: buildAppActionGuidance(app, "not_connected", anyVisibleAppConnected)
+        });
+        continue;
+      }
+      const policy = parsePolicyFromRow(row);
+      if (row.permission === "disabled") {
+        guidance.push({
+          app,
+          pillar,
+          reason: "paused",
+          action: buildAppActionGuidance(app, "paused", anyVisibleAppConnected)
+        });
+      } else if (!policy.allowRead) {
+        guidance.push({
+          app,
+          pillar,
+          reason: "read_disabled",
+          action: buildAppActionGuidance(app, "read_disabled", anyVisibleAppConnected)
+        });
+      } else {
+        const { staleHours, isStale } = computeSyncStaleness(row.last_sync_at ?? row.updated_at, nowMs);
+        if (isStale) {
+          guidance.push({
+            app,
+            pillar,
+            reason: "stale_sync",
+            action: buildAppActionGuidance(app, "stale_sync", anyVisibleAppConnected, staleHours)
+          });
+        }
+      }
     }
 
     const filterAllowedReadable = <T extends { app: AgentAppID; op: string }>(items: T[]): T[] =>
@@ -608,11 +718,13 @@ export class ExchangeStore {
       backend: this.backendMode,
       schemaVersion: SCHEMA_VERSION,
       instructions:
-        "See initialize instructions or chaox://guide/skill for full workflow rules. Call chaox_get_briefing for a one-shot daily overview.",
+        "See initialize instructions or chaox://guide/skill for full workflow rules. Call chaox_get_briefing for a one-shot 3-pillar daily or periodic overview.",
       updatedAt: latestUpdate,
       hasCustomPreferences,
       ...(hasCustomPreferences ? { preferences: truncatedPrefs } : {}),
       apps,
+      unconnectedApps,
+      guidance,
       pendingInbox: visiblePendingInbox,
       matchedPending,
       recentReceipts: filterAllowedReadable(receiptInfo.receipts)
@@ -962,8 +1074,15 @@ export class ExchangeStore {
     const allowFood = !policy || policy.allowedDomains.includes("food");
     const allowSkin = !policy || policy.allowedDomains.includes("skin");
     const allowToilet = !policy || policy.allowedDomains.includes("toilet");
+    const allowWorkouts = !policy || policy.allowedDomains.includes("workouts");
+    const allowSleep = !policy || policy.allowedDomains.includes("sleep");
 
-    const targetDate = options.date?.trim() || summary.today?.date || localDateKey(new Date().toISOString(), bxTimeZone);
+    const requestedDate = validateCalendarDateKey(options.date, "date");
+    const todayLocalDate = localDateKey(new Date().toISOString(), bxTimeZone);
+    const targetDate = requestedDate || todayLocalDate;
+    const summaryDate =
+      summary.today?.date ?? (summary.generatedAt ? localDateKey(summary.generatedAt, bxTimeZone) : null);
+    const summaryStale = Boolean(summaryDate && summaryDate !== todayLocalDate);
     const rawDay: BxDaySummary | null =
       summary.days?.find((day) => day.date === targetDate) ??
       (summary.today?.date === targetDate ? summary.today : null);
@@ -989,7 +1108,16 @@ export class ExchangeStore {
                   })
                 }
               : {}
-            : { totalCalories: 0, unknownCaloriesCount: 0, mealCount: 0, meals: [] }),
+            : {
+                totalCalories: 0,
+                unknownCaloriesCount: 0,
+                mealCount: 0,
+                meals: [],
+                activeEnergyKcal: null,
+                restingEnergyKcal: null,
+                totalBurnedKcal: null,
+                netEnergyKcal: null
+              }),
           ...(allowSkin ? {} : { skinCount: 0 }),
           ...(allowToilet ? {} : { bowelCount: 0, urinationCount: 0, toiletCount: 0 })
         }
@@ -1144,24 +1272,43 @@ export class ExchangeStore {
     const committedBowel = committedDay?.bowelCount ?? 0;
     const committedUrination = committedDay?.urinationCount ?? 0;
     const committedToilet = committedDay?.toiletCount ?? committedBowel + committedUrination;
+    const optimisticTotalCalories = Math.max(
+      0,
+      Math.round(((committedDay?.totalCalories ?? 0) + pendingCaloriesDelta) * 10) / 10
+    );
+    const hasCommittedBurned =
+      allowFood &&
+      typeof committedDay?.totalBurnedKcal === "number" &&
+      Number.isFinite(committedDay.totalBurnedKcal);
 
     return {
       generatedAt: summary.generatedAt ?? null,
       timeZoneIdentifier: bxTimeZone ?? null,
       targetDate,
+      summaryStale,
       committedDay,
       availableDays: summary.days?.map((day) => day.date) ?? [],
       catalog,
+      ...(allowWorkouts && summary.muscleRecovery ? { muscleRecovery: summary.muscleRecovery } : {}),
+      ...(allowSleep && summary.sleep ? { sleep: summary.sleep } : {}),
       optimisticOverlay: {
         pendingInboxCount: pendingMatched.length,
         optimisticTotals: {
-          totalCalories: Math.max(0, Math.round(((committedDay?.totalCalories ?? 0) + pendingCaloriesDelta) * 10) / 10),
+          totalCalories: optimisticTotalCalories,
           unknownCaloriesCount: Math.max(0, (committedDay?.unknownCaloriesCount ?? 0) + pendingUnknownCaloriesDelta),
           mealCount: Math.max(0, (committedDay?.mealCount ?? 0) + pendingMealCountDelta),
           skinCount: Math.max(0, (committedDay?.skinCount ?? 0) + pendingSkinCountDelta),
           bowelCount: Math.max(0, committedBowel + pendingBowelCountDelta),
           urinationCount: Math.max(0, committedUrination + pendingUrinationCountDelta),
-          toiletCount: Math.max(0, committedToilet + pendingBowelCountDelta + pendingUrinationCountDelta)
+          toiletCount: Math.max(0, committedToilet + pendingBowelCountDelta + pendingUrinationCountDelta),
+          ...(hasCommittedBurned
+            ? {
+                activeEnergyKcal: committedDay?.activeEnergyKcal ?? null,
+                restingEnergyKcal: committedDay?.restingEnergyKcal ?? null,
+                totalBurnedKcal: committedDay!.totalBurnedKcal!,
+                netEnergyKcal: Math.round((optimisticTotalCalories - committedDay!.totalBurnedKcal!) * 10) / 10
+              }
+            : {})
         },
         pendingRequests: pendingMatched.map((env) => ({
           requestId: env.requestId,
@@ -1385,10 +1532,22 @@ export class ExchangeStore {
     return { content: nextContent, updatedAt };
   }
 
-  async getBriefing(options: { date?: string; apps?: string[] } = {}): Promise<Record<string, unknown>> {
+  async getBriefing(options: {
+    date?: string;
+    from?: string;
+    to?: string;
+    apps?: string[];
+  } = {}): Promise<Record<string, unknown>> {
     const requestedApps: AgentAppID[] = options.apps?.length
       ? Array.from(new Set(options.apps.map((a) => ExchangeStore.parseAppId(a))))
       : ["sx", "bx", "csteix", "xyz"];
+
+    const dateParam = validateCalendarDateKey(options.date, "date");
+    const fromParam = validateCalendarDateKey(options.from, "from");
+    const toParam = validateCalendarDateKey(options.to, "to");
+    if (dateParam && (fromParam || toParam)) {
+      throw new Error("Pass either 'date' (single day) or 'from'/'to' (date range), not both.");
+    }
 
     const [stateRowsRes, inboxCountsRes, prefs] = await Promise.all([
       this.db.prepare("SELECT * FROM app_state").all<AppStateRow>(),
@@ -1407,21 +1566,104 @@ export class ExchangeStore {
     }
 
     const stateByApp = new Map(stateRowsRes.results.map((r) => [r.app as AgentAppID, r]));
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    let unifiedTimeZone = "UTC";
+    for (const candidate of ACTIVE_CHAOX_APPS) {
+      if (!requestedApps.includes(candidate)) continue;
+      const tz = extractTimeZoneFromAppRow(stateByApp.get(candidate));
+      if (tz) {
+        unifiedTimeZone = tz;
+        break;
+      }
+    }
+
+    const todayInUnifiedTz = localDateKey(nowIso, unifiedTimeZone);
+    let rangeFrom: string;
+    let rangeTo: string;
+    let effectiveDate: string;
+    if (dateParam) {
+      rangeFrom = dateParam;
+      rangeTo = dateParam;
+      effectiveDate = dateParam;
+    } else if (fromParam || toParam) {
+      rangeTo = toParam ?? todayInUnifiedTz;
+      rangeFrom = fromParam ?? rangeTo;
+      effectiveDate = rangeTo;
+    } else {
+      effectiveDate = todayInUnifiedTz;
+      rangeFrom = effectiveDate;
+      rangeTo = effectiveDate;
+    }
+    if (rangeFrom > rangeTo) {
+      throw new Error(`Invalid date range: 'from' (${rangeFrom}) must be on or before 'to' (${rangeTo}).`);
+    }
+    const rangeDays = calendarDaysInclusive(rangeFrom, rangeTo);
+    const rangeMode: "day" | "range" = rangeFrom === rangeTo ? "day" : "range";
+    const briefingRange = { from: rangeFrom, to: rangeTo, days: rangeDays, mode: rangeMode };
+
+    const anyVisibleAppConnected = requestedApps.some((app) => stateByApp.has(app));
     const appsStatus: Record<string, unknown> = {};
+    const missingApps: Array<{ app: AgentAppID; pillar: string; status: string; action: string }> = [];
+    const attention: Array<{ app: AgentAppID; pillar: string; kind: string; message: string }> = [];
+
     for (const app of requestedApps) {
+      const pillar = APP_PILLAR_META[app]?.pillar ?? "other";
+      const displayName = APP_PILLAR_META[app]?.displayName ?? app.toUpperCase();
       const row = stateByApp.get(app);
       if (!row) {
-        appsStatus[app] = { connected: false, permission: "disabled", pendingInboxCount: pendingCounts[app] ?? 0 };
+        const action = buildAppActionGuidance(app, "not_connected", anyVisibleAppConnected);
+        appsStatus[app] = {
+          connected: false,
+          pillar,
+          permission: "disabled",
+          pendingInboxCount: pendingCounts[app] ?? 0
+        };
+        missingApps.push({ app, pillar, status: "not_connected", action });
+        attention.push({ app, pillar, kind: "not_connected", message: action });
       } else {
         const policy = parsePolicyFromRow(row);
+        const lastSyncAt = row.last_sync_at ?? row.updated_at;
+        const { staleHours, isStale } = computeSyncStaleness(lastSyncAt, nowMs);
+        const pendingInboxCount = pendingCounts[app] ?? 0;
         appsStatus[app] = {
           connected: true,
+          pillar,
           permission: row.permission,
           allowRead: policy.allowRead,
           allowedDomains: policy.allowedDomains,
-          lastSyncAt: row.last_sync_at ?? row.updated_at,
-          pendingInboxCount: pendingCounts[app] ?? 0
+          lastSyncAt,
+          staleHours,
+          isStale,
+          pendingInboxCount
         };
+        if (row.permission === "disabled") {
+          const action = buildAppActionGuidance(app, "paused", anyVisibleAppConnected);
+          missingApps.push({ app, pillar, status: "paused", action });
+          attention.push({ app, pillar, kind: "paused", message: action });
+        } else if (!policy.allowRead) {
+          const action = buildAppActionGuidance(app, "read_disabled", anyVisibleAppConnected);
+          missingApps.push({ app, pillar, status: "read_disabled", action });
+          attention.push({ app, pillar, kind: "read_disabled", message: action });
+        } else {
+          if (isStale) {
+            attention.push({
+              app,
+              pillar,
+              kind: "stale_sync",
+              message: buildAppActionGuidance(app, "stale_sync", anyVisibleAppConnected, staleHours)
+            });
+          }
+          if (pendingInboxCount > 0) {
+            attention.push({
+              app,
+              pillar,
+              kind: "pending_inbox",
+              message: `${pendingInboxCount} queued write(s) waiting in ${displayName} inbox for device sync.`
+            });
+          }
+        }
       }
     }
 
@@ -1439,16 +1681,45 @@ export class ExchangeStore {
       };
     };
 
+    const compactCashFlowRange = (res: Record<string, unknown> | null) => {
+      if (!res) return null;
+      const agg = (res.aggregates ?? {}) as {
+        recordCount?: number;
+        pendingDeleteCount?: number;
+        totalsByCurrency?: Record<string, Record<string, number>>;
+        byProject?: Array<Record<string, unknown>>;
+        byTag?: Array<Record<string, unknown>>;
+      };
+      return {
+        from: rangeFrom,
+        to: rangeTo,
+        datasetUploaded: Boolean(res.datasetUploaded),
+        recordCount: agg.recordCount ?? 0,
+        pendingDeleteCount: agg.pendingDeleteCount ?? 0,
+        totalsByCurrency: agg.totalsByCurrency ?? {},
+        topProjects: (agg.byProject ?? []).slice(0, 5),
+        topTags: (agg.byTag ?? []).slice(0, 5)
+      };
+    };
+
     const buildSxBriefing = async () => {
       const row = stateByApp.get("sx");
       if (!row) return null;
       const policy = parsePolicyFromRow(row);
       if (row.permission === "disabled" || !policy.allowRead) {
-        return { enabled: false, reason: "read_disabled" };
+        return { enabled: false, reason: "read_disabled", paused: row.permission === "disabled" };
       }
       const allowed = new Set(policy.allowedDomains);
       const catalog = safeJsonParse<SxCatalog>(row.catalog_json);
-      const [todayExp, monthExp, todayInc, monthInc] = await Promise.all([
+      const summaryBundle = safeJsonParse<SxSummaryBundle>(row.summary_json);
+      const sxTz = catalog?.timeZoneIdentifier?.trim() || summaryBundle?.timeZoneIdentifier?.trim() || undefined;
+      const sxToday = localDateKey(nowIso, sxTz ?? unifiedTimeZone);
+      const summaryGeneratedDate = summaryBundle?.generatedAt
+        ? localDateKey(summaryBundle.generatedAt, sxTz ?? unifiedTimeZone)
+        : null;
+      const summaryStale = Boolean(summaryGeneratedDate && summaryGeneratedDate !== sxToday);
+
+      const [todayExp, monthExp, todayInc, monthInc, rangeExpPage, rangeIncPage] = await Promise.all([
         allowed.has("expenses") && row.summary_json
           ? this.readSxSummary({ period: "today", mode: "expense" }).catch(() => null)
           : Promise.resolve(null),
@@ -1460,16 +1731,43 @@ export class ExchangeStore {
           : Promise.resolve(null),
         allowed.has("incomes") && row.summary_json
           ? this.readSxSummary({ period: "month", mode: "income" }).catch(() => null)
+          : Promise.resolve(null),
+        allowed.has("expenses")
+          ? this.sx.listExpenses({ from: rangeFrom, to: rangeTo, limit: 1 }).catch(() => null)
+          : Promise.resolve(null),
+        allowed.has("incomes")
+          ? this.sx.listIncomes({ from: rangeFrom, to: rangeTo, limit: 1 }).catch(() => null)
           : Promise.resolve(null)
       ]);
+
+      if (summaryStale && rangeMode === "day" && rangeFrom === sxToday) {
+        attention.push({
+          app: "sx",
+          pillar: "cashFlow",
+          kind: "summary_stale",
+          message: `SX cached summary was generated on ${summaryGeneratedDate} (behind ${sxToday}); prefer 'inRange' dataset aggregates or sync SX.`
+        });
+      }
+
       const allProjects = allowed.has("projects") ? catalog?.projects ?? [] : [];
       return {
         enabled: true,
-        timeZoneIdentifier: catalog?.timeZoneIdentifier ?? null,
-        summaryCurrency: catalog?.summaryCurrency ?? null,
+        timeZoneIdentifier: sxTz ?? null,
+        summaryCurrency: catalog?.summaryCurrency ?? summaryBundle?.summaryCurrency ?? null,
         supportedCurrencies: catalog?.supportedCurrencies ?? [],
-        expense: { today: compactBucket(todayExp), month: compactBucket(monthExp) },
-        income: { today: compactBucket(todayInc), month: compactBucket(monthInc) },
+        summaryGeneratedAt: summaryBundle?.generatedAt ?? null,
+        summaryStale,
+        range: briefingRange,
+        expense: {
+          today: compactBucket(todayExp),
+          month: compactBucket(monthExp),
+          ...(allowed.has("expenses") ? { inRange: compactCashFlowRange(rangeExpPage) } : {})
+        },
+        income: {
+          today: compactBucket(todayInc),
+          month: compactBucket(monthInc),
+          ...(allowed.has("incomes") ? { inRange: compactCashFlowRange(rangeIncPage) } : {})
+        },
         ...(allowed.has("projects")
           ? {
               expenseProjects: allProjects
@@ -1489,28 +1787,85 @@ export class ExchangeStore {
       if (!row) return null;
       const policy = parsePolicyFromRow(row);
       if (row.permission === "disabled" || !policy.allowRead) {
-        return { enabled: false, reason: "read_disabled" };
+        return { enabled: false, reason: "read_disabled", paused: row.permission === "disabled" };
       }
       const allowed = new Set(policy.allowedDomains);
       const summaryBundle = safeJsonParse<BxSummaryBundle>(row.summary_json);
       const catalog = safeJsonParse<BxCatalog>(row.catalog_json);
       const bxTz = summaryBundle?.timeZoneIdentifier?.trim() || catalog?.timeZoneIdentifier?.trim() || undefined;
-      const targetDate = options.date?.trim() || summaryBundle?.today?.date || localDateKey(new Date().toISOString(), bxTz);
+      const targetDate = rangeTo;
 
-      const [bxSummary, sleepPage, workoutsPage] = await Promise.all([
+      const [bxSummary, sleepLatestPage, sleepRangePage, workoutsPage] = await Promise.all([
         summaryBundle ? this.readBxSummary({ date: targetDate }).catch(() => null) : Promise.resolve(null),
-        allowed.has("sleep") ? this.bx.listSleep({ limit: 1 }).catch(() => null) : Promise.resolve(null),
+        allowed.has("sleep") ? this.bx.listSleep({ to: rangeTo, limit: 1 }).catch(() => null) : Promise.resolve(null),
+        allowed.has("sleep") && rangeMode === "range"
+          ? this.bx.listSleep({ from: rangeFrom, to: rangeTo, limit: 31 }).catch(() => null)
+          : Promise.resolve(null),
         allowed.has("workouts")
-          ? this.bx.listWorkouts({ from: targetDate, to: targetDate, limit: 10 }).catch(() => null)
+          ? this.bx.listWorkouts({ from: rangeFrom, to: rangeTo, limit: 20 }).catch(() => null)
           : Promise.resolve(null)
       ]);
 
-      const sleepItems = (sleepPage?.items as Array<Record<string, unknown>> | undefined) ?? [];
+      const needsFoodRange = allowed.has("food") && (rangeMode === "range" || !bxSummary?.committedDay);
+      const foodRangePage = needsFoodRange
+        ? await this.bx.listFood({ from: rangeFrom, to: rangeTo, limit: 1 }).catch(() => null)
+        : null;
+
+      const summaryStale = Boolean(bxSummary?.summaryStale);
+      const bxToday = localDateKey(nowIso, bxTz ?? unifiedTimeZone);
+      if (summaryStale && rangeMode === "day" && targetDate === bxToday) {
+        attention.push({
+          app: "bx",
+          pillar: "body",
+          kind: "summary_stale",
+          message: `BX cached summary is from ${summaryBundle?.today?.date ?? "an earlier day"} (behind ${bxToday}); open BX to sync fresh daily energy and recovery metrics.`
+        });
+      }
+
+      const sleepItems = (sleepLatestPage?.items as Array<Record<string, unknown>> | undefined) ?? [];
+      const fallbackSummarySleep =
+        summaryBundle?.sleep?.latestNight && summaryBundle.sleep.latestNight.day <= rangeTo
+          ? summaryBundle.sleep.latestNight
+          : null;
+      const latestSleepRaw = sleepItems[0] ?? fallbackSummarySleep;
+      const latestSleep = latestSleepRaw
+        ? {
+            day: latestSleepRaw.day,
+            asleepMinutes: latestSleepRaw.asleepMinutes,
+            inBedMinutes: latestSleepRaw.inBedMinutes ?? null,
+            stagesMinutes: latestSleepRaw.stagesMinutes
+          }
+        : null;
+
+      const sleepVitals =
+        allowed.has("sleep") && summaryBundle?.sleep
+          ? {
+              averageAsleepMinutes7d: summaryBundle.sleep.averageAsleepMinutes7d ?? null,
+              nightsCount7d: summaryBundle.sleep.nightsCount7d ?? 0,
+              latestRestingHeartRateBpm: summaryBundle.sleep.latestRestingHeartRateBpm ?? null,
+              latestRestingHeartRateAt: summaryBundle.sleep.latestRestingHeartRateAt ?? null,
+              latestHeartRateVariabilityMs: summaryBundle.sleep.latestHeartRateVariabilityMs ?? null,
+              latestHeartRateVariabilityAt: summaryBundle.sleep.latestHeartRateVariabilityAt ?? null
+            }
+          : null;
+
+      const sleepInRange =
+        allowed.has("sleep") && sleepRangePage
+          ? {
+              from: rangeFrom,
+              to: rangeTo,
+              nightsCount: Number(sleepRangePage.totalCount ?? 0),
+              averageAsleepMinutes: (sleepRangePage.averageAsleepMinutes as number | null) ?? null
+            }
+          : null;
+
       const workoutItems = (workoutsPage?.items as Array<Record<string, unknown>> | undefined) ?? [];
       return {
         enabled: true,
         targetDate,
+        range: briefingRange,
         timeZoneIdentifier: bxTz ?? null,
+        summaryStale,
         summary: bxSummary
           ? {
               committedDay: bxSummary.committedDay,
@@ -1518,27 +1873,35 @@ export class ExchangeStore {
               recentSkinNames: (bxSummary.catalog as BxCatalog | null)?.recentSkinNames ?? {}
             }
           : null,
+        ...(allowed.has("food") && foodRangePage
+          ? {
+              foodInRange: {
+                from: rangeFrom,
+                to: rangeTo,
+                datasetUploaded: Boolean(foodRangePage.datasetUploaded),
+                ...((foodRangePage.aggregates as Record<string, unknown> | undefined) ?? {})
+              }
+            }
+          : {}),
         ...(allowed.has("sleep")
           ? {
-              latestSleep: sleepItems[0]
-                ? {
-                    day: sleepItems[0].day,
-                    asleepMinutes: sleepItems[0].asleepMinutes,
-                    inBedMinutes: sleepItems[0].inBedMinutes,
-                    stagesMinutes: sleepItems[0].stagesMinutes
-                  }
-                : null
+              latestSleep,
+              ...(sleepVitals ? { sleepVitals } : {}),
+              ...(sleepInRange ? { sleepInRange } : {})
             }
           : {}),
         ...(allowed.has("workouts")
           ? {
               workoutsOnDate: workoutItems.map((w) => ({
                 id: w.id,
+                date: typeof w.start === "string" ? localDateKey(w.start, bxTz) : targetDate,
                 effectiveActivityName: w.effectiveActivityName,
                 durationMinutes: w.durationMinutes,
                 activeEnergyKcal: w.activeEnergyKcal ?? null,
                 exerciseCount: Array.isArray(w.exercises) ? w.exercises.length : 0
-              }))
+              })),
+              workoutAggregates: (workoutsPage?.aggregates as Record<string, unknown> | undefined) ?? null,
+              ...(summaryBundle?.muscleRecovery ? { muscleRecovery: summaryBundle.muscleRecovery } : {})
             }
           : {})
       };
@@ -1549,14 +1912,11 @@ export class ExchangeStore {
       if (!row) return null;
       const policy = parsePolicyFromRow(row);
       if (row.permission === "disabled" || !policy.allowRead) {
-        return { enabled: false, reason: "read_disabled" };
+        return { enabled: false, reason: "read_disabled", paused: row.permission === "disabled" };
       }
-      const dateFilter = options.date?.trim();
       return {
         enabled: true,
-        ...(await this.csteix.getSummary(
-          dateFilter ? { from: dateFilter, to: dateFilter } : {}
-        ))
+        ...(await this.csteix.getSummary({ from: rangeFrom, to: rangeTo }))
       };
     };
 
@@ -1565,7 +1925,7 @@ export class ExchangeStore {
       if (!row) return null;
       const policy = parsePolicyFromRow(row);
       if (row.permission === "disabled" || !policy.allowRead) {
-        return { enabled: false, reason: "read_disabled" };
+        return { enabled: false, reason: "read_disabled", paused: row.permission === "disabled" };
       }
       return {
         enabled: true,
@@ -1580,11 +1940,229 @@ export class ExchangeStore {
       requestedApps.includes("xyz") ? buildXyzBriefing() : Promise.resolve(null)
     ]);
 
+    const resolvePillarStatus = (app: AgentAppID): "connected" | "not_connected" | "paused" | "read_disabled" => {
+      const row = stateByApp.get(app);
+      if (!row) return "not_connected";
+      if (row.permission === "disabled") return "paused";
+      if (!parsePolicyFromRow(row).allowRead) return "read_disabled";
+      return "connected";
+    };
+
+    const pillars: Record<string, unknown> = {};
+
+    if (requestedApps.includes("bx")) {
+      const status = resolvePillarStatus("bx");
+      const bxTyped = bxData as Record<string, unknown> | null;
+      if (status !== "connected" || !bxTyped?.enabled) {
+        pillars.body = { app: "bx", label: APP_PILLAR_META.bx.label, status };
+      } else {
+        const bxSummaryObj = bxTyped.summary as {
+          committedDay?: BxDaySummary | null;
+          optimisticOverlay?: { optimisticTotals?: Record<string, unknown> };
+        } | null;
+        const optTotals = bxSummaryObj?.optimisticOverlay?.optimisticTotals;
+        const foodInRange = bxTyped.foodInRange as Record<string, unknown> | undefined;
+        const latestSleep = bxTyped.latestSleep as { day?: string; asleepMinutes?: number } | null | undefined;
+        const sleepVitals = bxTyped.sleepVitals as Record<string, unknown> | undefined;
+        const sleepInRange = bxTyped.sleepInRange as { nightsCount?: number; averageAsleepMinutes?: number | null } | undefined;
+        const workoutAgg = bxTyped.workoutAggregates as {
+          workoutCount?: number;
+          totalDurationMinutes?: number;
+          totalVolumeKg?: number;
+        } | null | undefined;
+        const muscleRecovery = bxTyped.muscleRecovery as {
+          suggestedAreas?: string[];
+          restingMuscles?: unknown[];
+        } | undefined;
+        const useFoodRange = rangeMode === "range" || (!bxSummaryObj?.committedDay && Boolean(foodInRange?.datasetUploaded));
+        const bxRowPolicy = parsePolicyFromRow(stateByApp.get("bx")!);
+        const bxAllowed = new Set(bxRowPolicy.allowedDomains);
+
+        pillars.body = {
+          app: "bx",
+          label: APP_PILLAR_META.bx.label,
+          status,
+          ...(bxAllowed.has("food")
+            ? {
+                calories: useFoodRange
+                  ? (foodInRange?.totalCalories ?? 0)
+                  : (optTotals?.totalCalories ?? 0),
+                mealCount: useFoodRange
+                  ? (foodInRange?.recordCount ?? 0)
+                  : (optTotals?.mealCount ?? 0),
+                ...(rangeMode === "day" && optTotals?.totalBurnedKcal !== undefined
+                  ? {
+                      totalBurnedKcal: optTotals.totalBurnedKcal,
+                      netEnergyKcal: optTotals.netEnergyKcal ?? null
+                    }
+                  : {})
+              }
+            : {}),
+          ...(bxAllowed.has("sleep")
+            ? {
+                latestSleepDay: latestSleep?.day ?? null,
+                latestSleepMinutes: latestSleep?.asleepMinutes ?? null,
+                ...(sleepInRange
+                  ? {
+                      sleepNightsInRange: sleepInRange.nightsCount ?? 0,
+                      averageAsleepMinutesInRange: sleepInRange.averageAsleepMinutes ?? null
+                    }
+                  : {}),
+                ...(sleepVitals
+                  ? {
+                      averageAsleepMinutes7d: sleepVitals.averageAsleepMinutes7d ?? null,
+                      restingHeartRateBpm: sleepVitals.latestRestingHeartRateBpm ?? null,
+                      hrvMs: sleepVitals.latestHeartRateVariabilityMs ?? null
+                    }
+                  : {})
+              }
+            : {}),
+          ...(bxAllowed.has("workouts")
+            ? {
+                workoutCount: workoutAgg?.workoutCount ?? 0,
+                workoutMinutes: workoutAgg?.totalDurationMinutes ?? 0,
+                workoutVolumeKg: workoutAgg?.totalVolumeKg ?? 0,
+                ...(muscleRecovery
+                  ? {
+                      suggestedAreas: muscleRecovery.suggestedAreas ?? [],
+                      restingMuscleCount: Array.isArray(muscleRecovery.restingMuscles)
+                        ? muscleRecovery.restingMuscles.length
+                        : 0
+                    }
+                  : {})
+              }
+            : {}),
+          pendingInboxCount: pendingCounts.bx ?? 0
+        };
+      }
+    }
+
+    if (requestedApps.includes("csteix")) {
+      const status = resolvePillarStatus("csteix");
+      const csteixTyped = csteixData as Record<string, unknown> | null;
+      if (status !== "connected" || !csteixTyped?.enabled) {
+        pillars.innerCore = { app: "csteix", label: APP_PILLAR_META.csteix.label, status };
+      } else {
+        const dwell = csteixTyped.dwell as { enabled?: boolean; totalSeconds?: number; recordCount?: number } | undefined;
+        const meditation = csteixTyped.meditation as { enabled?: boolean; totalSeconds?: number; recordCount?: number } | undefined;
+        const marks = csteixTyped.marks as { enabled?: boolean; totalCount?: number } | undefined;
+        const wuxu = csteixTyped.wuxu as {
+          enabled?: boolean;
+          totalCount?: number;
+          allTimeCount?: number;
+          latestArticle?: { slug: string; title: string; localDate: string } | null;
+          latestOverallArticle?: { slug: string; title: string; localDate: string } | null;
+        } | undefined;
+        const latestWuxuRef = wuxu?.latestArticle ?? wuxu?.latestOverallArticle ?? null;
+        pillars.innerCore = {
+          app: "csteix",
+          label: APP_PILLAR_META.csteix.label,
+          status,
+          ...(dwell?.enabled ? { dwellSeconds: dwell.totalSeconds ?? 0 } : {}),
+          ...(meditation?.enabled ? { meditationSeconds: meditation.totalSeconds ?? 0 } : {}),
+          ...(marks?.enabled ? { marksCount: marks.totalCount ?? 0 } : {}),
+          ...(wuxu?.enabled
+            ? {
+                wuxuCountInRange: wuxu.totalCount ?? 0,
+                wuxuAllTimeCount: wuxu.allTimeCount ?? 0,
+                latestWuxu: latestWuxuRef
+                  ? {
+                      slug: latestWuxuRef.slug,
+                      title: latestWuxuRef.title,
+                      localDate: latestWuxuRef.localDate
+                    }
+                  : null
+              }
+            : {})
+        };
+      }
+    }
+
+    if (requestedApps.includes("sx")) {
+      const status = resolvePillarStatus("sx");
+      const sxTyped = sxData as Record<string, unknown> | null;
+      if (status !== "connected" || !sxTyped?.enabled) {
+        pillars.cashFlow = { app: "sx", label: APP_PILLAR_META.sx.label, status };
+      } else {
+        const summaryCurrency = (sxTyped.summaryCurrency as string | null) ?? null;
+        const sxTz = (sxTyped.timeZoneIdentifier as string | null) ?? unifiedTimeZone;
+        const sxToday = localDateKey(nowIso, sxTz);
+        const sxSummaryStale = Boolean(sxTyped.summaryStale);
+        const expGroup = sxTyped.expense as {
+          today?: { optimisticSameCurrencyTotal?: number | null; committedRecordCount?: number | null; summaryCurrency?: string | null } | null;
+          month?: { optimisticSameCurrencyTotal?: number | null } | null;
+          inRange?: { datasetUploaded?: boolean; recordCount?: number; totalsByCurrency?: Record<string, { net?: number }> } | null;
+        } | undefined;
+        const incGroup = sxTyped.income as {
+          today?: { optimisticSameCurrencyTotal?: number | null; committedRecordCount?: number | null; summaryCurrency?: string | null } | null;
+          month?: { optimisticSameCurrencyTotal?: number | null } | null;
+          inRange?: { datasetUploaded?: boolean; recordCount?: number; totalsByCurrency?: Record<string, { net?: number }> } | null;
+        } | undefined;
+
+        const summarizeSide = (
+          group: typeof expGroup
+        ): { count: number; netByCurrency: Record<string, number> } | undefined => {
+          if (!group?.inRange) return undefined;
+          if (group.inRange.datasetUploaded || (group.inRange.recordCount ?? 0) > 0) {
+            const netByCurrency: Record<string, number> = {};
+            for (const [cur, bucket] of Object.entries(group.inRange.totalsByCurrency ?? {})) {
+              if (typeof bucket?.net === "number") netByCurrency[cur] = bucket.net;
+            }
+            return { count: group.inRange.recordCount ?? 0, netByCurrency };
+          }
+          if (
+            rangeMode === "day" &&
+            rangeFrom === sxToday &&
+            !sxSummaryStale &&
+            group.today &&
+            typeof group.today.optimisticSameCurrencyTotal === "number"
+          ) {
+            const cur = group.today.summaryCurrency ?? summaryCurrency ?? "CNY";
+            return {
+              count: Number(group.today.committedRecordCount ?? 0),
+              netByCurrency: { [cur]: group.today.optimisticSameCurrencyTotal }
+            };
+          }
+          return { count: 0, netByCurrency: {} };
+        };
+
+        const expSummary = summarizeSide(expGroup);
+        const incSummary = summarizeSide(incGroup);
+        pillars.cashFlow = {
+          app: "sx",
+          label: APP_PILLAR_META.sx.label,
+          status,
+          summaryCurrency,
+          ...(expSummary
+            ? {
+                expenseCountInRange: expSummary.count,
+                expenseNetByCurrency: expSummary.netByCurrency,
+                monthExpenseTotal: expGroup?.month?.optimisticSameCurrencyTotal ?? null
+              }
+            : {}),
+          ...(incSummary
+            ? {
+                incomeCountInRange: incSummary.count,
+                incomeNetByCurrency: incSummary.netByCurrency,
+                monthIncomeTotal: incGroup?.month?.optimisticSameCurrencyTotal ?? null
+              }
+            : {}),
+          pendingInboxCount: pendingCounts.sx ?? 0
+        };
+      }
+    }
+
     return {
-      generatedAt: new Date().toISOString(),
-      requestedDate: options.date?.trim() || null,
+      generatedAt: nowIso,
+      requestedDate: dateParam ?? null,
+      effectiveDate,
+      range: briefingRange,
+      timeZoneIdentifier: unifiedTimeZone,
       hasCustomPreferences: prefs.updatedAt !== null,
       ...(prefs.updatedAt !== null ? { preferences: prefs.content } : {}),
+      pillars,
+      missingApps,
+      attention,
       apps: appsStatus,
       ...(requestedApps.includes("sx") ? { sx: sxData } : {}),
       ...(requestedApps.includes("bx") ? { bx: bxData } : {}),
@@ -1681,14 +2259,99 @@ export class ExchangeStore {
     };
   }
 
+  async dismissReceipts(options: {
+    app?: AgentAppID;
+    allowedApps?: ReadonlySet<AgentAppID> | null;
+    requestId?: string;
+    onlyIssues?: boolean;
+    enforceReadablePolicy?: boolean;
+  } = {}): Promise<{ deletedCount: number; deletedRequestIds: string[] }> {
+    const onlyIssues = options.onlyIssues ?? true;
+    const enforceReadablePolicy = options.enforceReadablePolicy ?? false;
+    const allowedAppSet = options.allowedApps && options.allowedApps.size > 0 ? options.allowedApps : null;
+
+    let targetApp: AgentAppID | undefined;
+    if (options.app) {
+      targetApp = ExchangeStore.parseAppId(options.app);
+      if (allowedAppSet && !allowedAppSet.has(targetApp)) {
+        throw new Error(`App '${targetApp}' is excluded by this endpoint's 'apps' scope.`);
+      }
+    }
+
+    const cleanRequestId = options.requestId?.trim() || undefined;
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (targetApp) {
+      clauses.push("app = ?");
+      params.push(targetApp);
+    }
+    if (cleanRequestId) {
+      clauses.push("request_id = ?");
+      params.push(cleanRequestId);
+    }
+    if (onlyIssues) {
+      clauses.push("status IN ('rejected', 'failed')");
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const selectRes = await this.db
+      .prepare(`SELECT request_id, app, op FROM receipts ${whereSql} ORDER BY processed_at DESC, rowid DESC`)
+      .bind(...params)
+      .all<{ request_id: string; app: string; op: string }>();
+
+    let candidates = selectRes.results;
+    if (allowedAppSet) {
+      candidates = candidates.filter((row) => allowedAppSet.has(row.app as AgentAppID));
+    }
+
+    if (enforceReadablePolicy && candidates.length > 0) {
+      const stateRes = await this.db
+        .prepare("SELECT app, bundle_id, app_version, permission, policy_json, capabilities_json, last_sync_at, updated_at FROM app_state")
+        .all<Omit<AppStateRow, "catalog_json" | "summary_json">>();
+      const stateByApp = new Map<AgentAppID, AppStateRow>();
+      for (const row of stateRes.results) {
+        stateByApp.set(row.app as AgentAppID, { ...row, catalog_json: null, summary_json: null });
+      }
+      candidates = candidates.filter((row) =>
+        isAppRecordReadable(stateByApp.get(row.app as AgentAppID), row.op)
+      );
+    }
+
+    if (candidates.length === 0) {
+      return { deletedCount: 0, deletedRequestIds: [] };
+    }
+
+    const deleteSql = onlyIssues
+      ? "DELETE FROM receipts WHERE request_id = ? AND app = ? AND status IN ('rejected', 'failed')"
+      : "DELETE FROM receipts WHERE request_id = ? AND app = ?";
+
+    const statements: SqlPreparedStatement[] = candidates.map((row) =>
+      this.db.prepare(deleteSql).bind(row.request_id, row.app)
+    );
+    const BATCH_SIZE = 80;
+    for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+      await this.db.batch(statements.slice(i, i + BATCH_SIZE));
+    }
+
+    const deletedRequestIds = candidates.map((row) => row.request_id);
+    return {
+      deletedCount: deletedRequestIds.length,
+      deletedRequestIds
+    };
+  }
+
   async listAppInbox(app: AgentAppID): Promise<Record<string, unknown>> {
-    const state = await this.getAppState(app);
-    const envelopes = await this.listPendingEnvelopes(app);
+    const [state, envelopes, receiptInfo] = await Promise.all([
+      this.getAppState(app),
+      this.listPendingEnvelopes(app),
+      this.checkReceipts({ app, limit: 50 })
+    ]);
     return {
       schemaVersion: SCHEMA_VERSION,
       app,
       permission: state?.permission ?? "disabled",
-      envelopes
+      envelopes,
+      recentReceipts: receiptInfo.receipts
     };
   }
 
@@ -1840,13 +2503,16 @@ export class ExchangeStore {
     await this.db.batch(statements);
     this.appStateCache.delete(app);
 
+    const { receipts: recentReceipts } = await this.checkReceipts({ app, limit: 50 });
+
     return {
       schemaVersion: SCHEMA_VERSION,
       app,
       permission: body.permission,
       policy: resolvedPolicy,
       lastSyncAt,
-      updatedAt: now
+      updatedAt: now,
+      recentReceipts
     };
   }
 

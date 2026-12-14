@@ -323,6 +323,14 @@ public actor AgentExchangeStore {
         self.clearRemoteConfiguration()
     }
 
+    private struct SnapshotReceiptsResponse: Decodable {
+        let recentReceipts: [AgentReceipt]?
+    }
+
+    private struct DismissReceiptsResponse: Decodable {
+        let deletedCount: Int?
+    }
+
     public func acknowledgeAttentionReceipts(through date: Date? = nil) {
         let store = self.defaults()
         let cutoff: Date = if let date {
@@ -333,6 +341,79 @@ public actor AgentExchangeStore {
                 .max() ?? Date()
         }
         store.set(cutoff, forKey: self.attentionAcknowledgedAtKey)
+    }
+
+    @discardableResult
+    public func dismissIssueReceipts(requestId: String? = nil) async throws -> Int {
+        await self.acquireLock()
+        defer { self.releaseLock() }
+
+        guard let config = self.remoteEndpointConfig() else {
+            throw AgentExchangeError.notConfigured
+        }
+
+        let trimmedRequestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyRequestId = (trimmedRequestId?.isEmpty == false) ? trimmedRequestId : nil
+        let path: String
+        if let nonEmptyRequestId {
+            var components = URLComponents()
+            components.queryItems = [URLQueryItem(name: "requestId", value: nonEmptyRequestId)]
+            let query = components.percentEncodedQuery ?? ""
+            path = query.isEmpty
+                ? "sync/\(self.app.rawValue)/receipts"
+                : "sync/\(self.app.rawValue)/receipts?\(query)"
+        } else {
+            path = "sync/\(self.app.rawValue)/receipts"
+        }
+
+        let data = try await self.performRemoteRequest(
+            baseURL: config.baseURL,
+            path: path,
+            method: "DELETE",
+            token: config.token,
+            body: nil
+        )
+
+        let decodedCount: Int? = if !data.isEmpty,
+            let decoded = try? AgentJSONCoding.decoder.decode(
+                DismissReceiptsResponse.self,
+                from: data
+            )
+        {
+            decoded.deletedCount
+        } else {
+            nil
+        }
+
+        let store = self.defaults()
+        let existing = self.cachedReceipts(from: store)
+        let pruned: [AgentReceipt] = if let nonEmptyRequestId {
+            existing.filter { $0.requestId != nonEmptyRequestId }
+        } else {
+            existing.filter { $0.status != .rejected && $0.status != .failed }
+        }
+        let localRemovedCount = existing.count - pruned.count
+        self.persistCachedStatus(
+            pendingInboxCount: self.cachedPendingInboxCount(from: store),
+            recentReceipts: pruned,
+            to: store
+        )
+
+        let acknowledgedAt = store.object(forKey: self.attentionAcknowledgedAtKey) as? Date
+        let remainingUnacknowledgedIssues = pruned.count { receipt in
+            guard receipt.status == .rejected || receipt.status == .failed else {
+                return false
+            }
+            if let acknowledgedAt {
+                return receipt.processedAt > acknowledgedAt
+            }
+            return true
+        }
+        if remainingUnacknowledgedIssues == 0 {
+            self.acknowledgeAttentionReceipts()
+        }
+
+        return decodedCount ?? localRemovedCount
     }
 
     public func loadStatus(receiptLimit: Int = 50) async -> AgentExchangeStatus {
@@ -660,7 +741,7 @@ public actor AgentExchangeStore {
         )
         do {
             let payload = try AgentJSONCoding.compactEncoder.encode(body)
-            _ = try await self.performRemoteRequest(
+            let responseData = try await self.performRemoteRequest(
                 baseURL: config.baseURL,
                 path: "sync/\(self.app.rawValue)/snapshot",
                 method: "PUT",
@@ -670,6 +751,19 @@ public actor AgentExchangeStore {
             let store = self.defaults()
             store.set(now, forKey: self.lastSyncKey)
             store.removeObject(forKey: self.lastErrorKey)
+            if !responseData.isEmpty,
+               let decoded = try? AgentJSONCoding.decoder.decode(
+                   SnapshotReceiptsResponse.self,
+                   from: responseData
+               ),
+               let serverReceipts = decoded.recentReceipts
+            {
+                self.persistCachedStatus(
+                    pendingInboxCount: self.cachedPendingInboxCount(from: store),
+                    recentReceipts: serverReceipts,
+                    to: store
+                )
+            }
         } catch {
             if !Self.isCancellationError(error) {
                 self.defaults().set(error.localizedDescription, forKey: self.lastErrorKey)
@@ -737,11 +831,12 @@ public actor AgentExchangeStore {
             let store = self.defaults()
             store.set(now, forKey: self.lastSyncKey)
             store.removeObject(forKey: self.lastErrorKey)
+            let baseReceipts = inboxResponse.recentReceipts ?? self.cachedReceipts(from: store)
             let updatedReceipts = result.receipts.isEmpty
-                ? self.cachedReceipts(from: store)
+                ? baseReceipts
                 : Self.mergeRecentReceipts(
                     incomingChronological: result.receipts,
-                    existing: self.cachedReceipts(from: store)
+                    existing: baseReceipts
                 )
             self.persistCachedStatus(
                 pendingInboxCount: 0,

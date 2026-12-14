@@ -385,7 +385,7 @@ export async function handleRequest(request: Request, env: ServerEnv): Promise<R
       return jsonResponse({ error: "Method not allowed" }, 405, cors.headers);
     }
 
-    const syncMatch = /^\/sync\/([a-z]+)\/(status|inbox|ack|snapshot|data)$/.exec(url.pathname);
+    const syncMatch = /^\/sync\/([a-z]+)\/(status|inbox|ack|snapshot|data|receipts)$/.exec(url.pathname);
     if (syncMatch) {
       const app = ExchangeStore.parseAppId(syncMatch[1]);
       const action = syncMatch[2];
@@ -428,6 +428,21 @@ export async function handleRequest(request: Request, env: ServerEnv): Promise<R
 
       if (action === "data" && request.method === "DELETE") {
         return jsonResponse(await store.wipeAppData(app), 200, cors.headers);
+      }
+
+      if (action === "receipts" && request.method === "DELETE") {
+        const requestId = url.searchParams.get("requestId")?.trim() || undefined;
+        const onlyIssues = url.searchParams.get("onlyIssues") !== "0";
+        return jsonResponse(
+          await store.dismissReceipts({
+            app,
+            requestId,
+            onlyIssues,
+            enforceReadablePolicy: false
+          }),
+          200,
+          cors.headers
+        );
       }
 
       return jsonResponse({ error: "Method not allowed" }, 405, cors.headers);

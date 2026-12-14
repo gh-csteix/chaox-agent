@@ -123,7 +123,7 @@ test("supports full SX + BX snapshot upload, MCP tools/resources/prompts, optimi
     body: { jsonrpc: "2.0", id: 2, method: "tools/list" }
   });
   const tools = (toolsRes.data.result as { tools: Array<{ name: string }> }).tools;
-  assert.equal(tools.length, 88);
+  assert.equal(tools.length, 89);
 
   const skillRes = await callJson(env, "/mcp", {
     method: "POST",
@@ -1141,7 +1141,7 @@ test("exposes complete SX MCP tool & property descriptions and fieldGuide in sx_
       }>;
     }
   ).tools;
-  assert.equal(tools.length, 88);
+  assert.equal(tools.length, 89);
 
   const sxTools = tools.filter((t) => t.name.startsWith("sx_"));
   assert.ok(sxTools.length >= 25);

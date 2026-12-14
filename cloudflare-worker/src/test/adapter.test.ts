@@ -11,7 +11,7 @@ function makeEnv(token = "secret-worker-token"): WorkerEnv {
   };
 }
 
-test("Cloudflare Worker thin adapter preserves cloudflare-d1 mode, serverInfo, auth, and 88 MCP tools", async () => {
+test("Cloudflare Worker thin adapter preserves cloudflare-d1 mode, serverInfo, auth, and 89 MCP tools", async () => {
   const env = makeEnv();
 
   const healthRes = await worker.fetch(new Request("https://chaox-test.workers.dev/health"), env);
@@ -58,7 +58,10 @@ test("Cloudflare Worker thin adapter preserves cloudflare-d1 mode, serverInfo, a
   const toolsJson = (await toolsRes.json()) as {
     result: { tools: Array<{ name: string; description?: string; inputSchema?: { properties?: Record<string, unknown> } }> };
   };
-  assert.equal(toolsJson.result.tools.length, 88);
+  assert.equal(toolsJson.result.tools.length, 89);
+
+  const dismissTool = toolsJson.result.tools.find((t) => t.name === "chaox_dismiss_receipts");
+  assert.ok(dismissTool, "Expected chaox_dismiss_receipts in worker tools/list");
 
   const setWorkoutTool = toolsJson.result.tools.find((t) => t.name === "bx_set_workout_exercises");
   assert.ok(setWorkoutTool, "Expected bx_set_workout_exercises in worker tools/list");
@@ -79,6 +82,7 @@ test("Cloudflare Worker thin adapter preserves cloudflare-d1 mode, serverInfo, a
   assert.ok(!scopedJson.result.tools.some((t) => t.name === "sx_list_expenses"));
   assert.ok(!scopedJson.result.tools.some((t) => t.name === "bx_record_food"));
   assert.ok(!scopedJson.result.tools.some((t) => t.name === "bx_set_workout_exercises"));
+  assert.ok(!scopedJson.result.tools.some((t) => t.name === "chaox_dismiss_receipts"));
 
   const statusRes = await worker.fetch(
     new Request("https://chaox-test.workers.dev/mcp", {

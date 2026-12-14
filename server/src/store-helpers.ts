@@ -687,6 +687,37 @@ export function localDateKey(timestampIso: string | undefined, timeZoneIdentifie
   return date.toISOString().slice(0, 10);
 }
 
+export function validateCalendarDateKey(raw: string | undefined, fieldName: string): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) {
+    throw new Error(`Invalid calendar date for '${fieldName}': '${raw}'. Expected YYYY-MM-DD.`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    throw new Error(`Invalid calendar date for '${fieldName}': '${raw}'. Expected a real YYYY-MM-DD date.`);
+  }
+  return trimmed;
+}
+
+export function calendarDaysInclusive(from: string, to: string): number {
+  const f = /^(\d{4})-(\d{2})-(\d{2})$/.exec(from);
+  const t = /^(\d{4})-(\d{2})-(\d{2})$/.exec(to);
+  if (!f || !t) return 1;
+  const fromMs = Date.UTC(Number(f[1]), Number(f[2]) - 1, Number(f[3]));
+  const toMs = Date.UTC(Number(t[1]), Number(t[2]) - 1, Number(t[3]));
+  return Math.max(1, Math.round((toMs - fromMs) / 86_400_000) + 1);
+}
+
 export function isoWeekKey(localDate: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(localDate.trim());
   if (!match) return "";

@@ -72,7 +72,7 @@ test("boots standalone Node HTTP server with persistent SQLite, enforces auth, h
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
       });
       const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-      assert.equal(listJson.result.tools.length, 88);
+      assert.equal(listJson.result.tools.length, 89);
 
       // Verify raw HTTP socket delivers gzip when Accept-Encoding: gzip is requested.
       const httpMod = await import("node:http");
@@ -110,7 +110,7 @@ test("boots standalone Node HTTP server with persistent SQLite, enforces auth, h
         req.end(JSON.stringify({ jsonrpc: "2.0", id: 201, method: "tools/list", params: {} }));
       });
       assert.equal(gzipCheck.contentEncoding, "gzip");
-      assert.equal(gzipCheck.toolCount, 88);
+      assert.equal(gzipCheck.toolCount, 89);
 
       // 4) Upload SX snapshot, queue expense, check status backend=sqlite, and drain inbox.
       const snapRes = await fetch(`${server1.baseUrl}/sync/sx/snapshot`, {

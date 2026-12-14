@@ -1,11 +1,11 @@
-Please help me set up my personal CHAOX Agent Protocol v1 (`chaox-agent/v1`) server so I can connect **{APP_NAME}** (the same server also supports SX, BX, and CSTEIX together).
+Please help me set up my personal CHAOX Agent Protocol v1 (`chaox-agent/v1`) server so I can connect **{APP_NAME}** (the same server unifies all three personal life pillars: **BX** for Body, **CSTEIX** for Inner Core, and **SX** for Cash Flow).
 
 Repository: https://github.com/gh-csteix/chaox-agent
 
 First, ask me whether I want Option A (Cloudflare — recommended if I want free zero-server-upkeep hosting) or Option B (self-hosted without Cloudflare), then guide me step by step or run the commands for me:
 
 ### Two-Key Security Design (Recommended Default)
-- **`CHAOX_SYNC_TOKEN`**: Used only inside my iPhone apps (SX / BX / CSTEIX) for syncing and policy updates (blocked with `403` on `/mcp`).
+- **`CHAOX_SYNC_TOKEN`**: Used only inside my iPhone apps (BX / CSTEIX / SX) for syncing and policy updates (blocked with `403` on `/mcp`).
 - **`CHAOX_MCP_TOKEN`**: Used only inside AI MCP clients (blocked with `403` on all `/sync/*` control-plane routes).
 
 ### Option A — Cloudflare Workers + D1 (Recommended: Free, No Credit Card)
@@ -27,7 +27,8 @@ First, ask me whether I want Option A (Cloudflare — recommended if I want free
    - Run `cd server && npm install && npm run build`, export `CHAOX_SYNC_TOKEN` and `CHAOX_MCP_TOKEN`, and run `npm start` behind Nginx/Caddy/Tailscale HTTPS.
 
 ### Verification & Final Output
-- Verify `GET https://<my-server>/health` returns HTTP `200` (`status: "ok"`), `CHAOX_SYNC_TOKEN` succeeds on `/sync/sx/status`, and `CHAOX_MCP_TOKEN` succeeds on `POST /mcp` (`tools/list`) while receiving `403` on `/sync/*`.
+- Verify `GET https://<my-server>/health` returns HTTP `200` (`status: "ok"`), `CHAOX_SYNC_TOKEN` succeeds on `/sync/sx/status`, and `CHAOX_MCP_TOKEN` succeeds on `POST /mcp` (`tools/list`, `chaox_get_status`, `chaox_get_briefing`) while receiving `403` on `/sync/*`.
+- Once connected in the first app on my iPhone, I can connect the other two CHAOX apps (BX / CSTEIX / SX) in seconds via **Connection & Keys -> Copy App Client Config** and tapping **Paste Config** in each sibling app.
 - Finish by giving me two copy-ready blocks:
 
 1. **App Client Config (tapping `Paste Config` in {APP_NAME} fills URL + both keys in one step)**:

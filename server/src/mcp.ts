@@ -199,6 +199,8 @@ async function dispatchTool(
       }
       return store.getBriefing({
         date: optStr(args, "date"),
+        from: optStr(args, "from"),
+        to: optStr(args, "to"),
         apps: requestedApps ?? allowedApps
       });
     }
@@ -209,6 +211,25 @@ async function dispatchTool(
       });
     case "chaox_cancel_pending":
       return store.cancelPending(String(args.requestId ?? ""), { allowedApps });
+    case "chaox_dismiss_receipts": {
+      if (scope.readOnly) {
+        throw new Error("Tool 'chaox_dismiss_receipts' is not available on this read-only MCP endpoint.");
+      }
+      const appArg = optStr(args, "app") as AgentAppID | undefined;
+      if (appArg) {
+        const parsedApp = ExchangeStore.parseAppId(appArg);
+        if (scope.apps && !scope.apps.has(parsedApp)) {
+          throw new Error(`App '${parsedApp}' is excluded by this endpoint's 'apps' scope.`);
+        }
+      }
+      return store.dismissReceipts({
+        app: appArg,
+        allowedApps: scope.apps ?? null,
+        requestId: optStr(args, "requestId"),
+        onlyIssues: true,
+        enforceReadablePolicy: true
+      });
+    }
     case "chaox_get_preferences":
       return store.getPreferences();
     case "chaox_update_preferences":
@@ -1313,28 +1334,31 @@ async function handleSingleRpc(
         const dateHint = typeof promptArgs.date === "string" ? promptArgs.date : "today";
         const dateArg = typeof promptArgs.date === "string" ? `date='${promptArgs.date}'` : "";
         const text =
-          `Review my ${dateHint} across SX, BX, and CSTEIX:\n` +
-          `1. Start with chaox_get_briefing(${dateArg}) for a unified snapshot.\n` +
-          `2. Drill into details as needed using sx_list_expenses / sx_list_incomes (check 'aggregates'), bx_list_sleep / bx_list_workouts / bx_list_food / bx_list_skin / bx_list_toilet, and csteix_get_wuxu.\n` +
-          `3. Highlight committed vs queued inbox items concisely.`;
+          `Review my ${dateHint} across the three personal pillars — Body (BX), Inner Core (CSTEIX), and Cash Flow (SX):\n` +
+          `1. Start with chaox_get_briefing(${dateArg}) for a timezone-aligned 3-pillar snapshot ('pillars', 'missingApps', 'attention', and per-app details).\n` +
+          `2. Synthesize each connected pillar concisely: Body (calories & net energy balance, bounded latest sleep + 7d RHR/HRV vitals, workouts & muscle recovery), Inner Core (dwell, meditation, marks, and Wuxu), and Cash Flow (exact 'inRange' optimistic spending/income + month progress).\n` +
+          `3. Drill into details only where helpful using sx_list_expenses / sx_list_incomes, bx_list_sleep / bx_list_workouts / bx_list_food / bx_list_skin / bx_list_toilet, and csteix_get_wuxu.\n` +
+          `4. Surface any 'attention' items (pending inbox writes, stale syncs, or unconnected sibling apps via Copy App Client Config -> Paste Config) clearly.`;
         return rpcResult(id, {
-          description: "Daily SX + BX + CSTEIX check-in",
+          description: "Daily 3-pillar check-in across Body (BX), Inner Core (CSTEIX), and Cash Flow (SX)",
           messages: [{ role: "user", content: { type: "text", text } }]
         });
       }
       if (promptName === "weekly_review") {
-        const weekRangeHint =
-          typeof promptArgs.from === "string" && typeof promptArgs.to === "string"
-            ? `from ${promptArgs.from} to ${promptArgs.to}`
-            : "for the past 7 days";
+        const hasRange = typeof promptArgs.from === "string" && typeof promptArgs.to === "string";
+        const weekRangeHint = hasRange
+          ? `from ${promptArgs.from} to ${promptArgs.to}`
+          : "for the past 7 days";
+        const briefingCall = hasRange
+          ? `chaox_get_briefing(from='${promptArgs.from}', to='${promptArgs.to}')`
+          : `chaox_get_briefing(from='<7-days-ago YYYY-MM-DD>', to='<today YYYY-MM-DD>')`;
         const text =
-          `Perform a weekly review ${weekRangeHint} across SX, BX, and CSTEIX:\n` +
-          `1. Call chaox_get_briefing and sx_get_summary(period='week', mode='expense') + sx_get_summary(period='week', mode='income').\n` +
-          `2. Use sx_list_expenses and sx_list_incomes with the date range and inspect 'aggregates.totalsByCurrency', 'byProject', and 'byTag'.\n` +
-          `3. Call bx_list_sleep, bx_list_workouts ('aggregates' for duration & volume kg), bx_list_food ('aggregates'), and csteix_get_summary + csteix_list_wuxu for the date window.\n` +
-          `4. Synthesize trends in spending, training volume, nutrition, sleep, stillness, and writing.`;
+          `Perform a periodic 3-pillar review ${weekRangeHint} across Body (BX), Inner Core (CSTEIX), and Cash Flow (SX):\n` +
+          `1. Call ${briefingCall} for a one-shot multi-day snapshot across all connected pillars (SX 'inRange' cash flow, BX 'foodInRange' / 'sleepInRange' / 'sleepVitals' / 'workoutAggregates' / 'muscleRecovery', CSTEIX range-scoped dwell/meditation/marks/Wuxu, plus 'pillars' and 'attention').\n` +
+          `2. Drill into breakdowns as needed with sx_list_expenses / sx_list_incomes ('aggregates.byProject', 'byTag'), bx_list_sleep / bx_list_workouts / bx_list_food, and csteix_list_wuxu for the same window.\n` +
+          `3. Synthesize cross-pillar patterns across Body (training load, recovery, sleep, nutrition), Inner Core (stillness, marks, Wuxu reflections), and Cash Flow (spending/income pace and top categories), noting any missing or stale pillars.`;
         return rpcResult(id, {
-          description: "7-day cross-app trend & aggregate review",
+          description: "Periodic 3-pillar trend & aggregate review across BX, CSTEIX, and SX",
           messages: [{ role: "user", content: { type: "text", text } }]
         });
       }

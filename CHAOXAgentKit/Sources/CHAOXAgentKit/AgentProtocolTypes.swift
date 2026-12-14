@@ -716,17 +716,20 @@ public struct AgentRemoteInboxResponse: Codable, Sendable, Equatable {
     public var app: AgentAppID
     public var permission: AgentPermissionTier
     public var envelopes: [AgentInboxEnvelope]
+    public var recentReceipts: [AgentReceipt]?
 
     public init(
         schemaVersion: String = AgentProtocolConstants.schemaVersion,
         app: AgentAppID,
         permission: AgentPermissionTier,
-        envelopes: [AgentInboxEnvelope] = []
+        envelopes: [AgentInboxEnvelope] = [],
+        recentReceipts: [AgentReceipt]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.app = app
         self.permission = permission
         self.envelopes = envelopes
+        self.recentReceipts = recentReceipts
     }
 }
 

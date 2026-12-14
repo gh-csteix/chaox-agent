@@ -56,18 +56,19 @@ public struct AgentCredentialInputUpdate: Sendable, Equatable {
 public enum AgentEndpointParser {
     public static let splitMCPTokenPlaceholder = "<YOUR_CHAOX_MCP_TOKEN>"
 
-    private static let trailingDelimiters = CharacterSet(charactersIn: "\"'`,.;:)]}>")
+    private static let trailingDelimiters = CharacterSet(charactersIn: "\"'`,.;:)]}>*，。、；：（）【】「」『』》")
     private static let tokenAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-    private static let residualWrappers = CharacterSet(charactersIn: "\"',;")
+    private static let residualWrappers = CharacterSet(charactersIn: "\"',;`<>")
     private static let structuredPastePattern =
-        #"(?:^|[\s,{])(?:bearer\s+|(?:url|endpoint|token|secret|authorization|chaox_sync_token|chaox_mcp_token|chaox_auth_token|地址|密钥|令牌)\s*[:=：\s])"#
+        #"(?:^|[\s,{(\"'*`•])(?:bearer\s+|(?:url|endpoint|token|secret|authorization|chaox_sync_token|chaox_mcp_token|chaox_auth_token|sync[\s_-]*token|mcp[\s_-]*token|ai[\s_-]*mcp[\s_-]*token|ai[\s_-]*token|服务端地址|服务器地址|地址|同步\s*密钥|同步\s*令牌|ai\s*mcp\s*密钥|ai\s*mcp\s*令牌|mcp\s*密钥|mcp\s*令牌|ai\s*密钥|ai\s*令牌|密钥|令牌)(?:\*{1,2}|_{1,2})?\s*[:=：＝\s])"#
     private static let explicitMCPLabelPattern =
-        #"(?:^|[\s,{])(?:chaox_mcp_token|mcp[\s_-]*token|ai[\s_-]*token|ai\s*密钥|ai\s*令牌)[^A-Za-z0-9._\-\r\n]{1,8}<?([A-Za-z0-9._-]{8,})>?"#
+        #"(?:^|[\s,{(\"'*`•])(?:chaox_mcp_token|ai[\s_-]*mcp[\s_-]*token|mcp[\s_-]*token|ai[\s_-]*token|ai\s*mcp\s*(?:密钥|令牌)|mcp\s*(?:密钥|令牌)|ai\s*(?:密钥|令牌))(?:\*{1,2}|_{1,2})?[^A-Za-z0-9._\-\r\n]{1,10}<?([A-Za-z0-9._-]{8,})>?[>"'`]?"#
     private static let explicitSyncLabelPattern =
-        #"(?:^|[\s,{])(?:chaox_sync_token|sync[\s_-]*token|同步密钥|同步令牌)[^A-Za-z0-9._\-\r\n]{1,8}<?([A-Za-z0-9._-]{8,})>?"#
+        #"(?:^|[\s,{(\"'*`•])(?:chaox_sync_token|sync[\s_-]*token|同步\s*(?:密钥|令牌))(?:\*{1,2}|_{1,2})?[^A-Za-z0-9._\-\r\n]{1,10}<?([A-Za-z0-9._-]{8,})>?[>"'`]?"#
 
     public static func parse(_ raw: String) -> AgentParsedEndpointInput {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedFences = self.stripCodeFenceLines(raw)
+        let trimmed = strippedFences.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return AgentParsedEndpointInput() }
 
         let matchedURL = self.extractURL(from: trimmed)
@@ -100,6 +101,11 @@ public enum AgentEndpointParser {
             token: matchedToken,
             mcpToken: mcpMatch?.value
         )
+    }
+
+    public static func looksLikeClientConfig(_ raw: String) -> Bool {
+        let parsed = self.parse(raw)
+        return parsed.url != nil && (parsed.token != nil || parsed.mcpToken != nil)
     }
 
     public static func displayHost(for urlString: String) -> String {
@@ -548,6 +554,17 @@ public enum AgentEndpointParser {
                     didAutoRecognizeConfig: true
                 )
             }
+            if let parsedMCP = parsed.mcpToken, allEmpty {
+                return AgentCredentialInputUpdate(
+                    url: currentURL,
+                    token: currentToken,
+                    mcpToken: parsedMCP,
+                    didUpdateURL: false,
+                    didUpdateToken: false,
+                    didUpdateMCPToken: true,
+                    didAutoRecognizeConfig: true
+                )
+            }
             if let parsedURL = parsed.url, allEmpty {
                 return AgentCredentialInputUpdate(
                     url: parsedURL,
@@ -587,8 +604,28 @@ public enum AgentEndpointParser {
         }
     }
 
+    private static func stripCodeFenceLines(_ text: String) -> String {
+        guard text.contains("```") || text.contains("~~~") else {
+            return text
+        }
+        let lines = text.components(separatedBy: .newlines)
+        let filtered = lines.filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                let suffix = trimmed.dropFirst(3)
+                return suffix.contains("```")
+            }
+            if trimmed.hasPrefix("~~~") {
+                let suffix = trimmed.dropFirst(3)
+                return suffix.contains("~~~")
+            }
+            return true
+        }
+        return filtered.joined(separator: "\n")
+    }
+
     private static func looksLikeStructuredPaste(_ text: String) -> Bool {
-        if text.contains("\n") || text.contains("\r") || text.contains("{") || text.contains("}") {
+        if text.contains("\n") || text.contains("\r") || text.contains("{") || text.contains("}") || text.contains("`") {
             return true
         }
         guard let regex = try? NSRegularExpression(
@@ -602,7 +639,10 @@ public enum AgentEndpointParser {
     }
 
     private static func extractURL(from text: String) -> (normalized: String, range: NSRange)? {
-        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s"'<>`]+"#, options: [.caseInsensitive]) else {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"https?://[^\s"'<>`\[\](){}*，。、；：（）【】「」『』《》]+"#,
+            options: [.caseInsensitive]
+        ) else {
             return nil
         }
         let fullRange = NSRange(text.startIndex ..< text.endIndex, in: text)
@@ -647,8 +687,8 @@ public enum AgentEndpointParser {
     private static func extractToken(from text: String, excludingRanges: [NSRange]) -> String? {
         let fullRange = NSRange(text.startIndex ..< text.endIndex, in: text)
         let explicitPatterns = [
-            #"(?:authorization\s*[:=]\s*["']?\s*)?bearer\s+([A-Za-z0-9._-]{8,})"#,
-            #"(?:token|secret|密钥|令牌)[^A-Za-z0-9._\-\r\n]{1,8}([A-Za-z0-9._-]{8,})"#,
+            #"(?:authorization\s*[:=：＝]\s*["'`]?\s*)?bearer\s+([A-Za-z0-9._-]{8,})"#,
+            #"(?:token|secret|密钥|令牌)(?:\*{1,2}|_{1,2})?[^A-Za-z0-9._\-\r\n]{1,10}<?([A-Za-z0-9._-]{8,})>?"#,
         ]
         for pattern in explicitPatterns {
             if let captured = self.firstCapture(
@@ -681,7 +721,7 @@ public enum AgentEndpointParser {
         if excludingRanges.isEmpty,
            text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
         {
-            let stripped = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            let stripped = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"'`<>"))
             if !stripped.isEmpty,
                stripped.unicodeScalars.allSatisfy({ self.tokenAllowed.contains($0) })
             {

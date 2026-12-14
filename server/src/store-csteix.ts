@@ -613,6 +613,18 @@ function normalizeOptionalNullableString(raw: string | null | undefined): string
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function extractCsteixTimeZone(row: AppStateRow): string | undefined {
+  const catalog = safeJsonParse<{ timeZoneIdentifier?: unknown }>(row.catalog_json);
+  if (typeof catalog?.timeZoneIdentifier === "string" && catalog.timeZoneIdentifier.trim()) {
+    return catalog.timeZoneIdentifier.trim();
+  }
+  const summary = safeJsonParse<{ timeZoneIdentifier?: unknown }>(row.summary_json);
+  if (typeof summary?.timeZoneIdentifier === "string" && summary.timeZoneIdentifier.trim()) {
+    return summary.timeZoneIdentifier.trim();
+  }
+  return undefined;
+}
+
 function recordDateInfo(rec: Record<string, unknown>): { iso?: string; localDate?: string } {
   const iso = [rec.startedAt, rec.occurredAt, rec.recordedAt, rec.createdAt, rec.endedAt].find(
     (v): v is string => typeof v === "string" && v.trim().length > 0
@@ -809,9 +821,11 @@ export class CsteixOperations {
   async getSummary(options: { from?: string; to?: string } = {}): Promise<Record<string, unknown>> {
     const { row, policy, allowedSet } = await this.getAllowedDomainsSet();
     const allowPlaces = allowedSet.has("places");
+    const csteixTimeZone = extractCsteixTimeZone(row);
 
     const result: Record<string, unknown> = {
       generatedAt: new Date().toISOString(),
+      timeZoneIdentifier: csteixTimeZone ?? null,
       from: options.from ?? null,
       to: options.to ?? null,
       allowedDomains: policy.allowedDomains,
@@ -888,6 +902,21 @@ export class CsteixOperations {
               .bind(filtered[0].id)
               .first<CsteixWuxuRow>()
           : null;
+      const latestArticle = latestRow ? toSummaryItem(mapWuxuRow(latestRow), false) : null;
+      let latestOverallArticle: CsteixWuxuSummaryItem | null | undefined;
+      if (options.from || options.to) {
+        if (allActive.length === 0) {
+          latestOverallArticle = null;
+        } else if (filtered.length > 0 && filtered[0].id === allActive[0].id) {
+          latestOverallArticle = latestArticle;
+        } else {
+          const overallRow = await this.db
+            .prepare("SELECT * FROM csteix_wuxu WHERE id = ?")
+            .bind(allActive[0].id)
+            .first<CsteixWuxuRow>();
+          latestOverallArticle = overallRow ? toSummaryItem(mapWuxuRow(overallRow), false) : null;
+        }
+      }
       result.wuxu = {
         enabled: true,
         totalCount: filtered.length,
@@ -897,7 +926,8 @@ export class CsteixOperations {
         coupletsByDimension,
         withEnglishCount,
         withRawNotesCount,
-        latestArticle: latestRow ? toSummaryItem(mapWuxuRow(latestRow), false) : null
+        latestArticle,
+        ...(latestOverallArticle !== undefined ? { latestOverallArticle } : {})
       };
     } else {
       result.wuxu = { enabled: false };
@@ -906,7 +936,7 @@ export class CsteixOperations {
     if (allowedSet.has("dwell")) {
       const filtered = (dwellDataset ?? []).filter((rec) => {
         const { iso, localDate } = recordDateInfo(rec);
-        return matchesDateRange(iso, options.from, options.to, localDate);
+        return matchesDateRange(iso, options.from, options.to, localDate, csteixTimeZone);
       });
       const stats = accumulateDurationByPillar(filtered);
       result.dwell = {
@@ -924,7 +954,7 @@ export class CsteixOperations {
     if (allowedSet.has("meditation")) {
       const filtered = (meditationDataset ?? []).filter((rec) => {
         const { iso, localDate } = recordDateInfo(rec);
-        return matchesDateRange(iso, options.from, options.to, localDate);
+        return matchesDateRange(iso, options.from, options.to, localDate, csteixTimeZone);
       });
       const stats = accumulateDurationByPillar(filtered);
       result.meditation = {
@@ -942,7 +972,7 @@ export class CsteixOperations {
     if (allowedSet.has("marks")) {
       const filtered = (marksDataset ?? []).filter((rec) => {
         const { iso, localDate } = recordDateInfo(rec);
-        return matchesDateRange(iso, options.from, options.to, localDate);
+        return matchesDateRange(iso, options.from, options.to, localDate, csteixTimeZone);
       });
       const byKind: Record<string, number> = {};
       const byPillar: Record<string, number> = {};
@@ -988,16 +1018,17 @@ export class CsteixOperations {
     limit?: number;
     offset?: number;
   } = {}): Promise<Record<string, unknown>> {
-    const { allowedSet } = await this.getAllowedDomainsSet();
+    const { row, allowedSet } = await this.getAllowedDomainsSet();
     if (!allowedSet.has("dwell")) {
       throw new Error("Domain 'dwell' is disabled by user policy in CSTEIX. Enable it in CSTEIX Settings -> AI Assistant.");
     }
     const allowPlaces = allowedSet.has("places");
+    const csteixTimeZone = extractCsteixTimeZone(row);
 
     const dataset = await this.ctx.readDataset<CsteixDwellRecord>("csteix", "dwell");
     let items = (dataset ?? []).filter((rec) => {
       const { iso, localDate } = recordDateInfo(rec);
-      return matchesDateRange(iso, options.from, options.to, localDate);
+      return matchesDateRange(iso, options.from, options.to, localDate, csteixTimeZone);
     });
     if (options.pillar?.trim()) {
       const target = normalizePillarFilter(options.pillar);
@@ -1010,6 +1041,7 @@ export class CsteixOperations {
     const sanitizedItems = allowPlaces ? page.items : page.items.map((item) => stripPlaceFields(item));
     return {
       readOnly: true,
+      timeZoneIdentifier: csteixTimeZone ?? null,
       placesIncluded: allowPlaces,
       datasetUploaded: dataset !== null,
       ...page,
@@ -1024,16 +1056,17 @@ export class CsteixOperations {
     limit?: number;
     offset?: number;
   } = {}): Promise<Record<string, unknown>> {
-    const { allowedSet } = await this.getAllowedDomainsSet();
+    const { row, allowedSet } = await this.getAllowedDomainsSet();
     if (!allowedSet.has("meditation")) {
       throw new Error("Domain 'meditation' is disabled by user policy in CSTEIX. Enable it in CSTEIX Settings -> AI Assistant.");
     }
     const allowPlaces = allowedSet.has("places");
+    const csteixTimeZone = extractCsteixTimeZone(row);
 
     const dataset = await this.ctx.readDataset<CsteixMeditationRecord>("csteix", "meditation");
     let items = (dataset ?? []).filter((rec) => {
       const { iso, localDate } = recordDateInfo(rec);
-      return matchesDateRange(iso, options.from, options.to, localDate);
+      return matchesDateRange(iso, options.from, options.to, localDate, csteixTimeZone);
     });
     if (options.pillar?.trim()) {
       const target = normalizePillarFilter(options.pillar);
@@ -1046,6 +1079,7 @@ export class CsteixOperations {
     const sanitizedItems = allowPlaces ? page.items : page.items.map((item) => stripPlaceFields(item));
     return {
       readOnly: true,
+      timeZoneIdentifier: csteixTimeZone ?? null,
       placesIncluded: allowPlaces,
       datasetUploaded: dataset !== null,
       ...page,
@@ -1061,16 +1095,17 @@ export class CsteixOperations {
     limit?: number;
     offset?: number;
   } = {}): Promise<Record<string, unknown>> {
-    const { allowedSet } = await this.getAllowedDomainsSet();
+    const { row, allowedSet } = await this.getAllowedDomainsSet();
     if (!allowedSet.has("marks")) {
       throw new Error("Domain 'marks' is disabled by user policy in CSTEIX. Enable it in CSTEIX Settings -> AI Assistant.");
     }
     const allowPlaces = allowedSet.has("places");
+    const csteixTimeZone = extractCsteixTimeZone(row);
 
     const dataset = await this.ctx.readDataset<CsteixMarkRecord>("csteix", "marks");
     let items = (dataset ?? []).filter((rec) => {
       const { iso, localDate } = recordDateInfo(rec);
-      return matchesDateRange(iso, options.from, options.to, localDate);
+      return matchesDateRange(iso, options.from, options.to, localDate, csteixTimeZone);
     });
     if (options.kind?.trim()) {
       const targetKind = options.kind.trim().toLowerCase();
@@ -1087,6 +1122,7 @@ export class CsteixOperations {
     const sanitizedItems = allowPlaces ? page.items : page.items.map((item) => stripPlaceFields(item));
     return {
       readOnly: true,
+      timeZoneIdentifier: csteixTimeZone ?? null,
       placesIncluded: allowPlaces,
       datasetUploaded: dataset !== null,
       ...page,

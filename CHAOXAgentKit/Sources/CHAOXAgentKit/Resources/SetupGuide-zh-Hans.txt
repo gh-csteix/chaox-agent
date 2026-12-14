@@ -1,11 +1,11 @@
-请帮我部署我自己的 CHAOX Agent Protocol v1（`chaox-agent/v1`）服务端，用于连接 **{APP_NAME}**（同一个服务端可同时连接 SX、BX 与 CSTEIX）。
+请帮我部署我自己的 CHAOX Agent Protocol v1（`chaox-agent/v1`）服务端，用于连接 **{APP_NAME}**（同一个服务端可同时连接个人生活三大支柱：**BX 强壮的身体**、**CSTEIX 稳定的内核** 与 **SX 健康的现金流**）。
 
 开源仓库：https://github.com/gh-csteix/chaox-agent
 
 请先询问我想用 **方案 A（免费免卡 Cloudflare，推荐免运维）** 还是 **方案 B（完全不依赖 Cloudflare 的自建部署）**，然后一步步指导我完成（若当前环境可直接执行命令，也请直接替我操作）：
 
 ### 密钥隔离建议（默认采用双密钥）
-- **`CHAOX_SYNC_TOKEN`**：仅填写在手机 App（SX / BX / CSTEIX）中，用于设备同步与权限策略上传（服务端禁止该令牌访问 `/mcp`）。
+- **`CHAOX_SYNC_TOKEN`**：仅填写在手机 App（BX / CSTEIX / SX）中，用于设备同步与权限策略上传（服务端禁止该令牌访问 `/mcp`）。
 - **`CHAOX_MCP_TOKEN`**：仅填写在 AI 客户端中，用于调用 MCP 工具（服务端禁止该令牌访问 `/sync/*` 控制面）。
 
 ### 方案 A — Cloudflare Workers + D1（推荐：免费、无需信用卡、免运维）
@@ -27,7 +27,8 @@
    - 在 `server/` 执行 `npm install && npm run build`，设置 `CHAOX_SYNC_TOKEN` 与 `CHAOX_MCP_TOKEN` 后 `npm start`，前置 Caddy / Nginx / Tailscale HTTPS 反向代理。
 
 ### 验收与最终输出
-- 验证 `GET https://<我的域名>/health` 返回 `200 ok`，且分别使用 `CHAOX_SYNC_TOKEN`（`/sync/sx/status` -> `200`）与 `CHAOX_MCP_TOKEN`（`/mcp` `tools/list` -> `200`，`/sync/*` -> `403`）校验权限隔离生效。
+- 验证 `GET https://<我的域名>/health` 返回 `200 ok`，且分别使用 `CHAOX_SYNC_TOKEN`（`/sync/sx/status` -> `200`）与 `CHAOX_MCP_TOKEN`（`/mcp` `tools/list`、`chaox_get_status`、`chaox_get_briefing` -> `200`，`/sync/*` -> `403`）校验权限隔离生效。
+- 在手机上连好第一个 App 后，可在「连接与密钥 -> 复制 App 客户端配置」中一键复制，再到另外两个 App（BX / CSTEIX / SX）点「粘贴配置」即可秒连同一服务端。
 - 完成后，请直接把下面两段配置发给我，方便我在 App 和 AI 客户端里一键复制使用：
 
 1. **{APP_NAME} 客户端配置（在 App 设置页点「粘贴配置」可同时填入同步与 AI 密钥）**：

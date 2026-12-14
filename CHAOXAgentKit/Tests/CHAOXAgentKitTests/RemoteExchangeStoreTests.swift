@@ -1404,6 +1404,162 @@ struct RemoteExchangeStoreTests {
         #expect(!fullDelete.allows(operation: "create_recent", app: .xyz))
     }
 
+    @Test("Reconciles cached receipts from inbox and snapshot responses and dismisses issue receipts")
+    func reconcilesReceiptsAndDismissesIssues() async throws {
+        let session = self.makeStubSession()
+        let store = AgentExchangeStore(
+            app: .bx,
+            defaultsSuiteName: "RemoteTests.\(UUID().uuidString)",
+            urlSession: session,
+            inMemoryTokenStorage: true
+        )
+        try await store.saveRemoteConfiguration(
+            urlString: "https://agent.example.com",
+            token: "sync-secret-123",
+            policy: AgentPermissionPolicy.preset(for: .readWrite, app: .bx, consentAcknowledged: true)
+        )
+
+        let t1 = Date(timeIntervalSince1970: 1_800_000_100)
+        let t2 = Date(timeIntervalSince1970: 1_800_000_200)
+        let t3 = Date(timeIntervalSince1970: 1_800_000_300)
+        let appliedReceipt = AgentReceipt(
+            requestId: "bx-applied-1",
+            app: .bx,
+            operation: "record_food",
+            status: .applied,
+            processedAt: t1,
+            summary: "Applied lunch"
+        )
+        let rejectedReceipt = AgentReceipt(
+            requestId: "bx-rejected/special 1",
+            app: .bx,
+            operation: "reorder_workout_exercises",
+            status: .rejected,
+            processedAt: t2,
+            errorCode: "not_found",
+            errorMessage: "Workout missing"
+        )
+        let failedReceipt = AgentReceipt(
+            requestId: "bx-failed-2",
+            app: .bx,
+            operation: "record_food",
+            status: .failed,
+            processedAt: t3,
+            errorCode: "db_locked",
+            errorMessage: "Locked"
+        )
+
+        final class MockState: @unchecked Sendable {
+            var deleteRequests: [(method: String, path: String, query: String?)] = []
+            var inboxServerReceipts: [AgentReceipt] = []
+            var snapshotServerReceipts: [AgentReceipt] = []
+            var deleteResponseBody = Data(#"{"deletedCount":1,"deletedRequestIds":["bx-rejected/special 1"]}"#.utf8)
+        }
+        let mock = MockState()
+        mock.inboxServerReceipts = [failedReceipt, rejectedReceipt, appliedReceipt]
+        mock.snapshotServerReceipts = [appliedReceipt]
+
+        StubURLProtocol.handler = { req, _ in
+            let method = req.httpMethod ?? "GET"
+            let path = req.url?.path ?? ""
+            let query = req.url?.query
+            if path == "/sync/bx/status" {
+                let status = AgentRemoteStatusResponse(
+                    app: .bx,
+                    configured: true,
+                    permission: .readWrite,
+                    lastSyncAt: t3,
+                    pendingInboxCount: 2,
+                    recentReceipts: [failedReceipt, rejectedReceipt, appliedReceipt]
+                )
+                return (200, try AgentJSONCoding.compactEncoder.encode(status))
+            }
+            if path == "/sync/bx/receipts", method == "DELETE" {
+                mock.deleteRequests.append((method, path, query))
+                return (200, mock.deleteResponseBody)
+            }
+            if path == "/sync/bx/inbox", method == "GET" {
+                let response = AgentRemoteInboxResponse(
+                    app: .bx,
+                    permission: .readWrite,
+                    envelopes: [
+                        AgentInboxEnvelope(
+                            requestId: "bx-new-applied",
+                            app: .bx,
+                            operation: "record_food",
+                            createdAt: t3,
+                            payload: ["name": .string("Apple")]
+                        )
+                    ],
+                    recentReceipts: mock.inboxServerReceipts
+                )
+                return (200, try AgentJSONCoding.compactEncoder.encode(response))
+            }
+            if path == "/sync/bx/ack", method == "POST" {
+                return (200, Data(#"{"ackedCount":1}"#.utf8))
+            }
+            if path == "/sync/bx/snapshot", method == "PUT" {
+                struct SnapResponse: Encodable {
+                    let schemaVersion: String
+                    let recentReceipts: [AgentReceipt]
+                }
+                let data = try AgentJSONCoding.compactEncoder.encode(
+                    SnapResponse(schemaVersion: AgentProtocolConstants.schemaVersion, recentReceipts: mock.snapshotServerReceipts)
+                )
+                return (200, data)
+            }
+            return (404, Data(#"{"error":"Not found"}"#.utf8))
+        }
+
+        // 1) Seed local cache via loadStatus (2 pending inbox items, 2 issues + 1 applied).
+        let loaded = await store.loadStatus(receiptLimit: 50)
+        #expect(loaded.recentReceipts.count == 3)
+        #expect(loaded.pendingInboxCount == 2)
+        #expect(loaded.attentionReceiptCount == 2)
+
+        // 2) Dismiss single issue receipt with characters needing percent-encoding.
+        let singleDeleted = try await store.dismissIssueReceipts(requestId: "bx-rejected/special 1")
+        #expect(singleDeleted == 1)
+        #expect(mock.deleteRequests.count == 1)
+        #expect(mock.deleteRequests[0].query == "requestId=bx-rejected/special%201")
+        let afterSingle = await store.cachedStatus()
+        #expect(afterSingle.recentReceipts.map(\.requestId) == ["bx-failed-2", "bx-applied-1"])
+        #expect(afterSingle.pendingInboxCount == 2)
+        #expect(afterSingle.attentionReceiptCount == 1)
+
+        // 3) Dismiss all remaining issue receipts (with minimal `{}` response body tolerated).
+        mock.deleteResponseBody = Data("{}".utf8)
+        let bulkDeleted = try await store.dismissIssueReceipts()
+        #expect(bulkDeleted == 1)
+        #expect(mock.deleteRequests.count == 2)
+        #expect(mock.deleteRequests[1].query == nil)
+        let afterBulk = await store.cachedStatus()
+        #expect(afterBulk.recentReceipts.map(\.requestId) == ["bx-applied-1"])
+        #expect(afterBulk.pendingInboxCount == 2)
+        #expect(afterBulk.attentionReceiptCount == 0)
+        #expect(afterBulk.attentionAcknowledgedAt != nil)
+
+        // 4) processInbox reconciles base receipts from server inboxResponse.recentReceipts + merges new receipt.
+        mock.inboxServerReceipts = [appliedReceipt]
+        _ = try await store.processInbox(now: t3.addingTimeInterval(60)) { _ in
+            .applied(recordId: "food-99", stableId: nil, summary: "Apple", details: nil)
+        }
+        let afterInbox = await store.cachedStatus()
+        #expect(afterInbox.recentReceipts.map(\.requestId) == ["bx-new-applied", "bx-applied-1"])
+        #expect(afterInbox.pendingInboxCount == 0)
+
+        // 5) publishSnapshot reconciles cached receipts from PUT /sync/bx/snapshot while keeping pendingInboxCount.
+        mock.snapshotServerReceipts = [appliedReceipt]
+        try await store.publishSnapshot(
+            metadata: AgentAppMetadata(app: .bx, bundleId: "com.lizhichao.bx", appVersion: "1.4.0", capabilities: ["summary"]),
+            catalog: ["timeZoneIdentifier": "Asia/Shanghai"],
+            summary: ["days": [String]()]
+        )
+        let afterSnapshot = await store.cachedStatus()
+        #expect(afterSnapshot.recentReceipts.map(\.requestId) == ["bx-applied-1"])
+        #expect(afterSnapshot.pendingInboxCount == 0)
+    }
+
     private static func makeSampleReceipts(count: Int) -> [AgentReceipt] {
         (1 ... count).map { index in
             let receiptStatus: AgentReceiptStatus = switch index {
