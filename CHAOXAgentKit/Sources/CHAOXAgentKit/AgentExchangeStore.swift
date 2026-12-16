@@ -23,8 +23,15 @@ public actor AgentExchangeStore {
     private var legacyFolderNameKey: String { "\(self.keyPrefix).folderName" }
     private var legacyTransportModeKey: String { "\(self.keyPrefix).transportMode" }
 
+    private struct StatusRead {
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<AgentExchangeStatus, Never>] = [:]
+    }
+
+    private var statusReads: [Int: StatusRead] = [:]
+    private var connectionRevision = 0
     private var isBusy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
 
     private static let maxCachedReceipts = 50
 
@@ -74,21 +81,52 @@ public actor AgentExchangeStore {
         return .standard
     }
 
-    private func acquireLock() async {
-        while self.isBusy {
-            await withCheckedContinuation { continuation in
-                self.waiters.append(continuation)
+    private func acquireLock() async throws {
+        try Task.checkCancellation()
+        let revision = self.connectionRevision
+        if self.isBusy {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    self.waiters.append((id, continuation))
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id) }
             }
+        } else {
+            self.isBusy = true
         }
-        self.isBusy = true
+        guard !Task.isCancelled, revision == self.connectionRevision else {
+            self.releaseLock()
+            throw CancellationError()
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let index = self.waiters.firstIndex(where: { $0.id == id }) else { return }
+        self.waiters.remove(at: index).continuation.resume(throwing: CancellationError())
     }
 
     private func releaseLock() {
-        self.isBusy = false
-        if !self.waiters.isEmpty {
-            let next = self.waiters.removeFirst()
-            next.resume()
+        // Hand ownership directly to the oldest waiter. A fresh request
+        // cannot overtake it while the resumed task is waiting to run.
+        if self.waiters.isEmpty {
+            self.isBusy = false
+        } else {
+            self.waiters.removeFirst().continuation.resume()
         }
+    }
+
+    private func connectionChanged() {
+        self.connectionRevision &+= 1
+        for waiter in self.waiters { waiter.continuation.resume(throwing: CancellationError()) }
+        self.waiters.removeAll()
+        self.invalidateStatusReads()
+    }
+
+    private func checkConnection(_ revision: Int) throws {
+        guard revision == self.connectionRevision else { throw CancellationError() }
+        try Task.checkCancellation()
     }
 
     public func currentPermission() -> AgentPermissionTier {
@@ -138,6 +176,7 @@ public actor AgentExchangeStore {
             store.set(encoded, forKey: self.policyKey)
         }
         store.set(sanitized.derivedTier.rawValue, forKey: self.permissionKey)
+        self.connectionChanged()
     }
 
     private func storedPolicy() -> AgentPermissionPolicy? {
@@ -187,6 +226,7 @@ public actor AgentExchangeStore {
         reuseSavedToken: Bool = false,
         requireMCPToken: Bool = false
     ) async throws {
+        let revision = self.connectionRevision
         let baseURL = try Self.normalizedRemoteURL(urlString)
         let effectiveToken = try self.resolveToken(token, reuseSavedToken: reuseSavedToken).value
         let effectiveMCPToken = try self.resolveMCPToken(
@@ -202,6 +242,7 @@ public actor AgentExchangeStore {
             token: nil,
             body: nil
         )
+        try self.checkConnection(revision)
         let health = try AgentJSONCoding.decoder.decode(AgentRemoteHealthResponse.self, from: healthData)
         guard health.status == "ok" else {
             throw AgentExchangeError.remoteRequestFailed(
@@ -217,6 +258,7 @@ public actor AgentExchangeStore {
             token: effectiveToken,
             body: nil
         )
+        try self.checkConnection(revision)
         _ = try AgentJSONCoding.decoder.decode(AgentRemoteStatusResponse.self, from: statusData)
 
         if let effectiveMCPToken {
@@ -229,6 +271,7 @@ public actor AgentExchangeStore {
                     token: effectiveMCPToken,
                     body: pingBody
                 )
+                try self.checkConnection(revision)
             } catch let AgentExchangeError.remoteRequestFailed(statusCode, _) {
                 throw AgentExchangeError.remoteRequestFailed(
                     statusCode: statusCode,
@@ -254,21 +297,32 @@ public actor AgentExchangeStore {
             reuseSavedToken: reuseSavedToken,
             required: requireMCPToken
         )
-        if resolvedToken.shouldSave {
+        let previousToken = resolvedToken.shouldSave ? self.savedRemoteToken() : resolvedToken.value
+        let tokenChanged = previousToken != resolvedToken.value
+        let replacing = self.savedRemoteURLString() != baseURL.absoluteString || tokenChanged
+        if tokenChanged {
             try self.tokenStorage.saveToken(resolvedToken.value, account: self.remoteTokenAccount)
         }
-        if let resolvedMCP {
-            if resolvedMCP.shouldSave {
+        do {
+            if let resolvedMCP, resolvedMCP.shouldSave {
                 try self.tokenStorage.saveToken(resolvedMCP.value, account: self.remoteMCPTokenAccount)
+            } else if resolvedMCP == nil, !reuseSavedToken {
+                self.tokenStorage.deleteToken(account: self.remoteMCPTokenAccount)
             }
-        } else if !reuseSavedToken {
-            self.tokenStorage.deleteToken(account: self.remoteMCPTokenAccount)
+        } catch {
+            if tokenChanged { self.restoreSyncToken(previousToken) }
+            throw error
         }
 
         let store = self.defaults()
+        if replacing { self.clearCachedConnection(in: store) }
         store.set(baseURL.absoluteString, forKey: self.remoteURLKey)
         store.removeObject(forKey: self.lastErrorKey)
         self.removeLegacyFolderDefaults(from: store)
+        let revision = self.connectionRevision
+        defer {
+            if self.connectionRevision == revision { self.connectionChanged() }
+        }
         if let policy {
             var acknowledged = policy
             acknowledged.consentAcknowledged = true
@@ -294,23 +348,47 @@ public actor AgentExchangeStore {
         }
     }
 
+    /// Keychain writes are separate. Never allow a failed pair update to send
+    /// the new sync token to the previously saved endpoint.
+    private func restoreSyncToken(_ previous: String?) {
+        if let previous,
+           (try? self.tokenStorage.saveToken(previous, account: self.remoteTokenAccount)) != nil {
+            return
+        }
+        // No usable prior token. Detach any URL before best-effort removal
+        // of the uncommitted token. Leave the saved permissions untouched.
+        let store = self.defaults()
+        store.removeObject(forKey: self.remoteURLKey)
+        self.clearCachedConnection(in: store)
+        self.tokenStorage.deleteToken(account: self.remoteTokenAccount)
+        self.connectionChanged()
+    }
+
     public func clearRemoteConfiguration() {
         self.tokenStorage.deleteToken(account: self.remoteTokenAccount)
         self.tokenStorage.deleteToken(account: self.remoteMCPTokenAccount)
         let store = self.defaults()
         store.removeObject(forKey: self.remoteURLKey)
+        self.clearCachedConnection(in: store)
+        store.removeObject(forKey: self.policyKey)
+        self.removeLegacyFolderDefaults(from: store)
+        store.set(AgentPermissionTier.disabled.rawValue, forKey: self.permissionKey)
+        self.connectionChanged()
+    }
+
+    private func clearCachedConnection(in store: UserDefaults) {
         store.removeObject(forKey: self.lastSyncKey)
         store.removeObject(forKey: self.lastErrorKey)
         store.removeObject(forKey: self.pendingInboxCountKey)
         store.removeObject(forKey: self.recentReceiptsKey)
-        store.removeObject(forKey: self.policyKey)
         store.removeObject(forKey: self.tokenModeKey)
         store.removeObject(forKey: self.attentionAcknowledgedAtKey)
-        self.removeLegacyFolderDefaults(from: store)
-        store.set(AgentPermissionTier.disabled.rawValue, forKey: self.permissionKey)
     }
 
     public func wipeRemoteAndClearConfiguration() async throws {
+        try await self.acquireLock()
+        defer { self.releaseLock() }
+        let revision = self.connectionRevision
         if let config = self.remoteEndpointConfig() {
             _ = try await self.performRemoteRequest(
                 baseURL: config.baseURL,
@@ -320,6 +398,7 @@ public actor AgentExchangeStore {
                 body: nil
             )
         }
+        try self.checkConnection(revision)
         self.clearRemoteConfiguration()
     }
 
@@ -340,13 +419,15 @@ public actor AgentExchangeStore {
                 .compactMap(\.self)
                 .max() ?? Date()
         }
+        if let previous = store.object(forKey: self.attentionAcknowledgedAtKey) as? Date, previous >= cutoff { return }
         store.set(cutoff, forKey: self.attentionAcknowledgedAtKey)
     }
 
     @discardableResult
     public func dismissIssueReceipts(requestId: String? = nil) async throws -> Int {
-        await self.acquireLock()
+        try await self.acquireLock()
         defer { self.releaseLock() }
+        let revision = self.connectionRevision
 
         guard let config = self.remoteEndpointConfig() else {
             throw AgentExchangeError.notConfigured
@@ -374,6 +455,8 @@ public actor AgentExchangeStore {
             body: nil
         )
 
+        try self.checkConnection(revision)
+        defer { self.invalidateStatusReads() }
         let decodedCount: Int? = if !data.isEmpty,
             let decoded = try? AgentJSONCoding.decoder.decode(
                 DismissReceiptsResponse.self,
@@ -417,7 +500,49 @@ public actor AgentExchangeStore {
     }
 
     public func loadStatus(receiptLimit: Int = 50) async -> AgentExchangeStatus {
-        await self.loadRemoteStatus(receiptLimit: receiptLimit)
+        guard !Task.isCancelled else { return self.cachedStatus() }
+        let limit = max(1, min(receiptLimit, Self.maxCachedReceipts))
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if self.statusReads[limit] == nil {
+                    let task = Task {
+                        let result = await self.loadRemoteStatus(receiptLimit: limit)
+                        guard !Task.isCancelled else { return }
+                        self.finishStatusRead(limit: limit, result: result)
+                    }
+                    self.statusReads[limit] = StatusRead(task: task)
+                }
+                self.statusReads[limit]?.waiters[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelStatusWaiter(id, limit: limit) }
+        }
+    }
+
+    private func cancelStatusWaiter(_ id: UUID, limit: Int) {
+        guard let waiter = self.statusReads[limit]?.waiters.removeValue(forKey: id) else { return }
+        if self.statusReads[limit]?.waiters.isEmpty == true {
+            self.statusReads.removeValue(forKey: limit)?.task.cancel()
+        }
+        waiter.resume(returning: self.cachedStatus())
+    }
+
+    private func finishStatusRead(limit: Int, result: AgentExchangeStatus) {
+        guard let read = self.statusReads.removeValue(forKey: limit) else { return }
+        for waiter in read.waiters.values { waiter.resume(returning: result) }
+    }
+
+    /// A successful local sync, a failed write or an endpoint change is newer
+    /// than any status request already on the wire. Release every reader now.
+    private func invalidateStatusReads() {
+        guard !self.statusReads.isEmpty else { return }
+        let current = self.cachedStatus()
+        for read in self.statusReads.values {
+            read.task.cancel()
+            for waiter in read.waiters.values { waiter.resume(returning: current) }
+        }
+        self.statusReads.removeAll()
     }
 
     public func cachedStatus() -> AgentExchangeStatus {
@@ -457,7 +582,7 @@ public actor AgentExchangeStore {
         datasets: [String: JSONValue]? = nil,
         now: Date = Date()
     ) async throws {
-        await self.acquireLock()
+        try await self.acquireLock()
         defer { self.releaseLock() }
 
         let policy = self.currentPolicy()
@@ -477,7 +602,7 @@ public actor AgentExchangeStore {
         metadata: AgentAppMetadata,
         now: Date = Date()
     ) async throws {
-        await self.acquireLock()
+        try await self.acquireLock()
         defer { self.releaseLock() }
 
         let policy = self.currentPolicy()
@@ -495,7 +620,7 @@ public actor AgentExchangeStore {
         now: Date = Date(),
         handler: @Sendable (AgentInboxEnvelope) async -> AgentInboxOutcome
     ) async throws -> AgentInboxRunResult {
-        await self.acquireLock()
+        try await self.acquireLock()
         defer { self.releaseLock() }
 
         return try await self.processRemoteInbox(now: now, handler: handler)
@@ -505,6 +630,7 @@ public actor AgentExchangeStore {
         since: Date? = nil,
         includeDeleted: Bool = true
     ) async throws -> AgentRemoteWuxuDeltaResponse {
+        let revision = self.connectionRevision
         guard let config = self.remoteEndpointConfig() else {
             throw AgentExchangeError.notConfigured
         }
@@ -533,6 +659,7 @@ public actor AgentExchangeStore {
             token: config.token,
             body: nil
         )
+        try self.checkConnection(revision)
         return try AgentJSONCoding.decoder.decode(AgentRemoteWuxuDeltaResponse.self, from: data)
     }
 
@@ -636,27 +763,17 @@ public actor AgentExchangeStore {
     }
 
     private func isRemoteConfigured() -> Bool {
-        guard let rawURL = self.defaults().string(forKey: self.remoteURLKey),
-              (try? Self.normalizedRemoteURL(rawURL)) != nil
-        else {
-            return false
-        }
-        return self.tokenStorage.readToken(account: self.remoteTokenAccount) != nil
+        self.remoteEndpointConfig() != nil
     }
 
     private func loadRemoteStatus(receiptLimit: Int) async -> AgentExchangeStatus {
+        guard !Task.isCancelled else { return self.cachedStatus() }
         let store = self.defaults()
         let policy = self.currentPolicy()
         let permission = policy.derivedTier
         let lastSyncAt = store.object(forKey: self.lastSyncKey) as? Date
         let cachedError = store.string(forKey: self.lastErrorKey)
-        let remoteURL = self.savedRemoteURLString()
-
-        guard self.isRemoteConfigured(),
-              let rawURL = remoteURL,
-              let baseURL = try? Self.normalizedRemoteURL(rawURL),
-              let token = self.tokenStorage.readToken(account: self.remoteTokenAccount)
-        else {
+        guard let (baseURL, token) = self.remoteEndpointConfig() else {
             return AgentExchangeStatus(
                 isConfigured: false,
                 permission: permission,
@@ -665,19 +782,19 @@ public actor AgentExchangeStore {
                 pendingInboxCount: 0,
                 recentReceipts: [],
                 lastError: cachedError,
-                remoteEndpointURL: remoteURL
+                remoteEndpointURL: self.savedRemoteURLString()
             )
         }
 
         do {
-            let clamped = max(1, min(receiptLimit, 50))
             let data = try await self.performRemoteRequest(
                 baseURL: baseURL,
-                path: "sync/\(self.app.rawValue)/status?limit=\(clamped)",
+                path: "sync/\(self.app.rawValue)/status?limit=\(receiptLimit)",
                 method: "GET",
                 token: token,
                 body: nil
             )
+            try Task.checkCancellation()
             let decoded = try AgentJSONCoding.decoder.decode(AgentRemoteStatusResponse.self, from: data)
             let resolvedTokenMode = decoded.tokenMode ?? .legacy
             store.set(resolvedTokenMode.rawValue, forKey: self.tokenModeKey)
@@ -727,6 +844,7 @@ public actor AgentExchangeStore {
         now: Date
     ) async throws {
         guard let config = self.remoteEndpointConfig() else { return }
+        let revision = self.connectionRevision
 
         let policy = self.currentPolicy()
         let permission = policy.derivedTier
@@ -748,6 +866,7 @@ public actor AgentExchangeStore {
                 token: config.token,
                 body: payload
             )
+            try self.checkConnection(revision)
             let store = self.defaults()
             store.set(now, forKey: self.lastSyncKey)
             store.removeObject(forKey: self.lastErrorKey)
@@ -764,9 +883,12 @@ public actor AgentExchangeStore {
                     to: store
                 )
             }
+            self.invalidateStatusReads()
         } catch {
+            try self.checkConnection(revision)
             if !Self.isCancellationError(error) {
                 self.defaults().set(error.localizedDescription, forKey: self.lastErrorKey)
+                self.invalidateStatusReads()
             }
             throw error
         }
@@ -776,6 +898,7 @@ public actor AgentExchangeStore {
         now: Date,
         handler: @Sendable (AgentInboxEnvelope) async -> AgentInboxOutcome
     ) async throws -> AgentInboxRunResult {
+        let revision = self.connectionRevision
         let policy = self.currentPolicy()
         let permission = policy.derivedTier
         guard (permission.allowsExchangeAccess || policy.allowsExchangeAccess),
@@ -792,6 +915,7 @@ public actor AgentExchangeStore {
                 token: config.token,
                 body: nil
             )
+            try self.checkConnection(revision)
             let inboxResponse = try AgentJSONCoding.decoder.decode(AgentRemoteInboxResponse.self, from: inboxData)
 
             var result = AgentInboxRunResult()
@@ -803,6 +927,7 @@ public actor AgentExchangeStore {
                     now: now,
                     handler: handler
                 )
+                try self.checkConnection(revision)
                 result.processedCount += 1
                 result.receipts.append(receipt)
                 switch receipt.status {
@@ -828,6 +953,7 @@ public actor AgentExchangeStore {
                 )
             }
 
+            try self.checkConnection(revision)
             let store = self.defaults()
             store.set(now, forKey: self.lastSyncKey)
             store.removeObject(forKey: self.lastErrorKey)
@@ -843,10 +969,13 @@ public actor AgentExchangeStore {
                 recentReceipts: updatedReceipts,
                 to: store
             )
+            self.invalidateStatusReads()
             return result
         } catch {
+            try self.checkConnection(revision)
             if !Self.isCancellationError(error) {
                 self.defaults().set(error.localizedDescription, forKey: self.lastErrorKey)
+                self.invalidateStatusReads()
             }
             throw error
         }

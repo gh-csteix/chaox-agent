@@ -63,6 +63,206 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
 
 @Suite("Remote AgentExchangeStore", .serialized)
 struct RemoteExchangeStoreTests {
+    private final class DelayedResponse: @unchecked Sendable {
+        let release = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var requests = 0
+        var count: Int { self.lock.withLock { self.requests } }
+
+        func waitUntilStarted() async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while self.count == 0 {
+                guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        func waitForFirstRequest() throws {
+            let first = self.lock.withLock {
+                self.requests += 1
+                return self.requests == 1
+            }
+            if first {
+                guard self.release.wait(timeout: .now() + 4) == .success else {
+                    throw URLError(.timedOut)
+                }
+            }
+        }
+
+        func response() throws -> (Int, Data) {
+            try self.waitForFirstRequest()
+            let status = AgentRemoteStatusResponse(
+                app: .sx, configured: true, permission: .appendOnly,
+                pendingInboxCount: 9, recentReceipts: [], tokenMode: .split
+            )
+            return (200, try AgentJSONCoding.encoder.encode(status))
+        }
+    }
+
+    @Test("Late status cannot restore the previous endpoint", arguments: [true, false])
+    func ignoresStatusFromReplacedConnection(disconnect: Bool) async throws {
+        let store = AgentExchangeStore(
+            app: .sx, defaultsSuiteName: "SwitchTests.\(UUID().uuidString)",
+            urlSession: self.makeStubSession(), inMemoryTokenStorage: true
+        )
+        let delay = DelayedResponse()
+        StubURLProtocol.handler = { _, _ in try delay.response() }
+        defer { StubURLProtocol.handler = nil }
+        try await store.saveRemoteConfiguration(urlString: "https://first.example", token: "fixture")
+        let old = Task { await store.loadStatus() }
+        try await delay.waitUntilStarted()
+        if disconnect {
+            await store.clearRemoteConfiguration()
+        } else {
+            try await store.saveRemoteConfiguration(urlString: "https://second.example", token: "fixture")
+        }
+        delay.release.signal()
+        let returned = await old.value
+        let current = await store.cachedStatus()
+        #expect(returned == current)
+        #expect(current.remoteEndpointURL == (disconnect ? nil : "https://second.example"))
+        #expect(current.pendingInboxCount == 0)
+        #expect(current.tokenMode == .legacy)
+        #expect(current.lastError == nil)
+    }
+
+    @Test("Overlapping status readers share the same request and cancel independently")
+    func concurrentReadersShareStatus() async throws {
+        let store = AgentExchangeStore(
+            app: .sx, defaultsSuiteName: "SharedTests.\(UUID().uuidString)",
+            urlSession: self.makeStubSession(), inMemoryTokenStorage: true
+        )
+        try await store.saveRemoteConfiguration(urlString: "https://first.example", token: "fixture")
+        let delay = DelayedResponse()
+        StubURLProtocol.handler = { _, _ in try delay.response() }
+        defer { StubURLProtocol.handler = nil }
+        let first = Task { await store.loadStatus() }
+        try await delay.waitUntilStarted()
+        let second = Task { await store.loadStatus(receiptLimit: 100) }
+        let leaving = Task { await store.loadStatus() }
+        try await Task.sleep(for: .milliseconds(50))
+        leaving.cancel()
+        let cached = await leaving.value
+        delay.release.signal()
+        let active = await first.value
+        #expect(cached.pendingInboxCount == 0 && cached.lastError == nil)
+        #expect(active.pendingInboxCount == 9)
+        #expect(await second.value == active)
+        #expect(delay.count == 1)
+        _ = await store.loadStatus()
+        #expect(delay.count == 2)
+    }
+
+    @Test("A late deletion response cannot clear a replacement configuration")
+    func lateWipePreservesNewConnection() async throws {
+        let store = AgentExchangeStore(
+            app: .sx, defaultsSuiteName: "WipeTests.\(UUID().uuidString)",
+            urlSession: self.makeStubSession(), inMemoryTokenStorage: true
+        )
+        let delay = DelayedResponse()
+        StubURLProtocol.handler = { request, _ in
+            #expect(request.url?.host == "old.example")
+            try delay.waitForFirstRequest()
+            return (200, Data(#"{"cleared":true}"#.utf8))
+        }
+        defer { StubURLProtocol.handler = nil }
+        try await store.saveRemoteConfiguration(urlString: "https://old.example", token: "fixture")
+        let wipe = Task { try await store.wipeRemoteAndClearConfiguration() }
+        try await delay.waitUntilStarted()
+        let queued = Task { try await store.wipeRemoteAndClearConfiguration() }
+        queued.cancel()
+        await #expect(throws: CancellationError.self) { try await queued.value }
+        try await store.saveRemoteConfiguration(urlString: "https://new.example", token: "other")
+        delay.release.signal()
+        await #expect(throws: CancellationError.self) { try await wipe.value }
+        #expect(await store.savedRemoteURLString() == "https://new.example")
+        #expect(await store.savedRemoteToken() == "other")
+        #expect(delay.count == 1)
+    }
+
+    @Test("Disabling exchange while awaiting the inbox skips the handler and acknowledgement")
+    func pausedInboxSkipsHandler() async throws {
+        let store = AgentExchangeStore(
+            app: .sx, defaultsSuiteName: "PauseTests.\(UUID().uuidString)",
+            urlSession: self.makeStubSession(), inMemoryTokenStorage: true
+        )
+        let delay = DelayedResponse()
+        StubURLProtocol.handler = { _, _ in
+            try delay.waitForFirstRequest()
+            let envelope = AgentInboxEnvelope(
+                requestId: "delayed", app: .sx, operation: "record_expense", createdAt: Date(), payload: [:]
+            )
+            let inbox = AgentRemoteInboxResponse(app: .sx, permission: .appendOnly, envelopes: [envelope])
+            return (200, try AgentJSONCoding.encoder.encode(inbox))
+        }
+        defer { StubURLProtocol.handler = nil }
+        try await store.saveRemoteConfiguration(urlString: "https://old.example", token: "fixture")
+        let read = Task {
+            try await store.processInbox { _ in
+                Issue.record("A paused exchange must not apply an envelope")
+                return .failed(errorCode: "unexpected", message: "Paused")
+            }
+        }
+        try await delay.waitUntilStarted()
+        await store.setPermission(.disabled)
+        delay.release.signal()
+        await #expect(throws: CancellationError.self) { try await read.value }
+        let status = await store.cachedStatus()
+        #expect(status.permission == .disabled && status.lastError == nil)
+        #expect(delay.count == 1)
+    }
+
+    @Test("CSTEIX does not import an article delta from a former connection")
+    func ignoresDisplacedDelta() async throws {
+        let store = AgentExchangeStore(
+            app: .csteix, defaultsSuiteName: "ArticleTests.\(UUID().uuidString)",
+            urlSession: self.makeStubSession(), inMemoryTokenStorage: true
+        )
+        let delay = DelayedResponse()
+        StubURLProtocol.handler = { _, _ in
+            try delay.waitForFirstRequest()
+            let delta = AgentRemoteWuxuDeltaResponse(syncedAt: Date(), totalCount: 0)
+            return (200, try AgentJSONCoding.encoder.encode(delta))
+        }
+        defer { StubURLProtocol.handler = nil }
+        try await store.saveRemoteConfiguration(urlString: "https://old.example", token: "fixture")
+        let old = Task { try await store.fetchWuxuDelta() }
+        try await delay.waitUntilStarted()
+        try await store.saveRemoteConfiguration(urlString: "https://new.example", token: "replacement")
+        delay.release.signal()
+        await #expect(throws: CancellationError.self) { try await old.value }
+        #expect(try await store.fetchWuxuDelta().totalCount == 0)
+    }
+
+    @Test("Changing a remote endpoint discards its cached status even without disconnecting first")
+    func replacesCachedRemoteState() async throws {
+        let store = AgentExchangeStore(
+            app: .sx, defaultsSuiteName: "ReplaceTests.\(UUID().uuidString)",
+            urlSession: self.makeStubSession(), inMemoryTokenStorage: true
+        )
+        let receipts = Self.makeSampleReceipts(count: 5)
+        StubURLProtocol.handler = { _, _ in
+            let status = AgentRemoteStatusResponse(
+                app: .sx, configured: true, permission: .appendOnly,
+                pendingInboxCount: 4, recentReceipts: receipts, tokenMode: .split
+            )
+            return (200, try AgentJSONCoding.encoder.encode(status))
+        }
+        defer { StubURLProtocol.handler = nil }
+        try await store.saveRemoteConfiguration(urlString: "https://first.example", token: "fixture")
+        _ = await store.loadStatus()
+        await store.acknowledgeAttentionReceipts()
+        let previous = await store.cachedStatus()
+        #expect(previous.recentReceipts.count == 5 && previous.pendingInboxCount == 4)
+        await store.acknowledgeAttentionReceipts(through: .distantPast)
+        #expect(await store.cachedStatus().attentionAcknowledgedAt == previous.attentionAcknowledgedAt)
+        try await store.saveRemoteConfiguration(urlString: "https://second.example", token: "replacement")
+        let current = await store.cachedStatus()
+        #expect(current.recentReceipts.isEmpty && current.pendingInboxCount == 0)
+        #expect(current.tokenMode == .legacy && current.attentionAcknowledgedAt == nil)
+        #expect(previous.policy == current.policy)
+    }
+
     private func makeStubSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
@@ -688,15 +888,80 @@ struct RemoteExchangeStoreTests {
         #expect(await store.currentPermission() == .disabled)
     }
 
+    @Test("A failed second token write cannot pair a new app token with the old endpoint",
+          arguments: [PairFailure.initial, .replacement, .rollback])
+    func failedPairSavePreservesPreviousConfiguration(failure: PairFailure) async throws {
+        struct FailingStorage: AgentTokenStorage {
+            let storage = InMemoryTokenStorage()
+            let failure: PairFailure
+            func readToken(account: String) -> String? { self.storage.readToken(account: account) }
+            func saveToken(_ token: String, account: String) throws {
+                if token == "unwritable" { throw URLError(.cannotWriteToFile) }
+                if self.failure == .rollback, self.readToken(account: account) == "second-app" {
+                    throw URLError(.cannotWriteToFile)
+                }
+                try self.storage.saveToken(token, account: account)
+            }
+            func deleteToken(account: String) {
+                // A locked store may reject cleanup as well as the rollback.
+                if self.failure != .rollback { self.storage.deleteToken(account: account) }
+            }
+        }
+
+        let suite = "PairSaveTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AgentExchangeStore(
+            app: .sx, defaultsSuiteName: suite, urlSession: self.makeStubSession(),
+            tokenStorage: FailingStorage(failure: failure)
+        )
+        let configured = failure != .initial
+        if configured {
+            try await store.saveRemoteConfiguration(
+                urlString: "https://first.example", token: "first-app", mcpToken: "first-mcp"
+            )
+            defaults.set(3, forKey: "chaox.agent.sx.pendingInboxCount")
+        }
+        let previous = await store.cachedStatus()
+        await #expect(throws: URLError.self) {
+            try await store.saveRemoteConfiguration(
+                urlString: "https://second.example", token: "second-app", mcpToken: "unwritable"
+            )
+        }
+        if failure == .rollback {
+            StubURLProtocol.handler = { _, _ in
+                Issue.record("A detached connection must not make a request")
+                throw URLError(.badURL)
+            }
+            defer { StubURLProtocol.handler = nil }
+            let detached = await store.loadStatus()
+            #expect(!detached.isConfigured && detached.remoteEndpointURL == nil)
+            #expect(detached.pendingInboxCount == 0 && detached.recentReceipts.isEmpty)
+            #expect(detached.policy == previous.policy)
+            #expect(await store.savedMCPToken() == "first-mcp")
+            return
+        }
+        #expect(await store.savedRemoteToken() == (configured ? "first-app" : nil))
+        #expect(await store.savedMCPToken() == (configured ? "first-mcp" : nil))
+        #expect(await store.cachedStatus() == previous)
+    }
+
+    enum PairFailure: Sendable { case initial, replacement, rollback }
+
     @Test("Reuses saved token for connection tests and URL updates without rewriting storage")
     func reusesSavedTokenForTestAndSave() async throws {
         final class SpyTokenStorage: AgentTokenStorage, @unchecked Sendable {
             private let lock = NSLock()
             private var tokens: [String: String] = [:]
+            private var reads = 0
+            var syncTokenReads: Int { self.lock.withLock { self.reads } }
             var saveCallCount = 0
 
             func readToken(account: String) -> String? {
-                self.lock.withLock { self.tokens[account] }
+                self.lock.withLock {
+                    if account.hasSuffix(".remoteToken") { self.reads += 1 }
+                    return self.tokens[account]
+                }
             }
 
             func saveToken(_ token: String, account: String) throws {
@@ -815,6 +1080,11 @@ struct RemoteExchangeStoreTests {
         #expect(await store.cachedStatus().lastError == nil)
         #expect(await store.currentPolicy().allowedDomains == ["expenses", "projects"])
         #expect(await store.currentPolicy().allowUpdate)
+
+        let initialReads = spyStorage.syncTokenReads
+        let status = await store.loadStatus()
+        #expect(status.isConfigured && status.lastError == nil)
+        #expect(spyStorage.syncTokenReads == initialReads + 1)
 
         await store.clearRemoteConfiguration()
         #expect(await store.savedRemoteToken() == nil)
@@ -971,6 +1241,52 @@ struct RemoteExchangeStoreTests {
         #expect(cleared.recentReceipts.isEmpty)
         #expect(cleared.attentionReceiptCount == 0)
         #expect(!cleared.hasAttentionIssue)
+    }
+
+    @Test("SX can read an old sync failure at launch before the new exchange completes")
+    func foregroundRecoveryReplacesTheCachedFailure() async throws {
+        let suite = "ForegroundRecovery.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let tokens = InMemoryTokenStorage()
+        defer {
+            StubURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+        func makeStore() -> AgentExchangeStore {
+            AgentExchangeStore(app: .sx, defaultsSuiteName: suite, urlSession: self.makeStubSession(), tokenStorage: tokens)
+        }
+        let previous = makeStore()
+        try await previous.saveRemoteConfiguration(urlString: "https://agent.example.org", token: "fixture")
+        let meta = AgentAppMetadata(app: .sx, bundleId: "ai.chaox.sx", appVersion: "1.0", capabilities: [])
+        StubURLProtocol.handler = { _, _ in throw URLError(.notConnectedToInternet) }
+        await #expect(throws: Error.self) {
+            try await previous.publishSnapshot(metadata: meta, catalog: ["a": 1], summary: ["b": 2])
+        }
+        let priorError = try #require(await previous.cachedStatus().lastError)
+        let relaunched = makeStore()
+        #expect(await relaunched.cachedStatus().lastError == priorError)
+
+        StubURLProtocol.handler = { request, _ in
+            if request.url?.path == "/sync/sx/inbox" {
+                let inbox = AgentRemoteInboxResponse(app: .sx, permission: .appendOnly, envelopes: [])
+                return try (200, AgentJSONCoding.encoder.encode(inbox))
+            }
+            return (503, Data(#"{"error":"Snapshot unavailable"}"#.utf8))
+        }
+        _ = try await relaunched.processInbox { _ in
+            Issue.record("Unexpected envelope")
+            return .failed(errorCode: "unexpected", message: "Unexpected envelope")
+        }
+        #expect(await relaunched.cachedStatus().lastError == nil)
+        await #expect(throws: AgentExchangeError.self) {
+            try await relaunched.publishSnapshot(metadata: meta, catalog: ["a": 1], summary: ["b": 2])
+        }
+        let freshError = try #require(await relaunched.cachedStatus().lastError)
+        #expect(freshError.contains("Snapshot unavailable"))
+
+        StubURLProtocol.handler = { _, _ in (200, Data("{}".utf8)) }
+        try await relaunched.publishSnapshot(metadata: meta, catalog: ["a": 1], summary: ["b": 2])
+        #expect(await makeStore().cachedStatus().lastError == nil)
     }
 
     @Test("Task and URL cancellation errors never overwrite or pollute lastError")
