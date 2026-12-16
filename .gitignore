@@ -12,4 +12,10 @@ data/
 *.sqlite-shm
 wrangler.local.toml
 .wrangler/
+/cloudflare-worker/.cloudflare/
+/cloudflare-worker/cloudflare.local.json
+/cloudflare-worker/.dev.vars
+/cloudflare-worker/.dev.vars.*
+/cloudflare-worker/.env.*
+!/cloudflare-worker/.env.example
 Caddyfile

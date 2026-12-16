@@ -1,81 +1,98 @@
-# chaox-agent-worker (Recommended Cloudflare Workers + D1 Adapter)
+# CHAOX Agent on Cloudflare Workers and D1
 
-**Recommended (optional, free, card-free)** serverless deployment adapter for the core server in [`../server/`](../server/).
+This adapter runs in your Cloudflare account. [The shared server](../server/) owns the protocol, tools, and SQLite migrations. BX, CSTEIX, and SX keep their existing HTTPS and MCP endpoints. CHAOX operates no backend. You can also [run the server without Cloudflare](../server/README.md).
 
-Runs inside **your own Cloudflare account** using Workers + D1 (500 MB per database / 5 GB account storage, 5M row reads/day, 100k Worker requests/day free tier with hard caps and **no credit card required**). CHAOX never hosts your data or operates a backend.
+## First installation
 
-> **Prefer not to use Cloudflare?** You do not need Cloudflare at all — all core protocol logic, all 72 MCP tools, and SQLite migrations live in vendor-neutral [`../server/`](../server/). Run it directly on any VPS (Docker + Caddy), Mac mini / NAS (Tailscale), container PaaS, or Node 22.13+. See [`../server/README.md`](../server/README.md).
-
----
-
-## Choose Your Setup Style
-
-### Option 1 — Let Your AI Coding Agent Deploy It for You (Easiest)
-
-If you use Claude Code, Cursor, Codex, OpenClaw, or Antigravity, clone this repo and paste this prompt directly to your AI assistant:
-
-> Help me deploy `chaox-agent/cloudflare-worker` to my own Cloudflare account:
-> 1. Run `npm install` in `cloudflare-worker/`.
-> 2. Run `npx wrangler whoami`; if I am not logged in, run `npx wrangler login` and wait while I approve access in my browser.
-> 3. Run `npm run setup` to create the free D1 database, write a gitignored `wrangler.local.toml`, apply migrations (`../server/migrations`), deploy the Worker, generate & set `CHAOX_SYNC_TOKEN` (for iPhone apps) + `CHAOX_MCP_TOKEN` (for AI clients), and verify `/health`, `/sync/sx/status`, and `/mcp`.
-> 4. Give me the final iOS client config (`CHAOX_SYNC_TOKEN`) and AI MCP client config (`CHAOX_MCP_TOKEN`).
-
----
-
-### Option 2 — One-Command Automated Setup (Terminal)
+Use Node.js 22.23+, 24.22+, or 26.12+ within the respective major. Run commands from `cloudflare-worker/`. The lockfile installs the local `cf` CLI. No global CLI is needed.
 
 ```bash
 cd cloudflare-worker
-npm install
-npx wrangler login        # opens browser once to authorize your Cloudflare account
-npm run setup             # automates D1 create, migrations, deploy, two-key secrets, and live verify
+npm ci
+npm run setup -- --dry-run
+npx cf auth login
+npm run setup
 ```
 
-What `npm run setup` does safely and idempotently:
-1. Confirms Cloudflare login (`npx wrangler whoami`). If your Cloudflare login has multiple accounts, run with `CLOUDFLARE_ACCOUNT_ID=<account-id> npm run setup`.
-2. Finds or creates D1 database `chaox-agent` (`wrangler d1 create chaox-agent`).
-3. Writes `wrangler.local.toml` with your personal `database_id` (`wrangler.local.toml` is gitignored so personal IDs are never committed). On re-runs, an existing `wrangler.local.toml` matching your `database_id` is preserved so custom edits are kept intact.
-4. Applies all `../server/migrations/*.sql` schema migrations to your remote D1 database.
-5. Deploys the thin Worker adapter (routes stay closed with HTTP `401` while secrets are unset).
-6. Generates two 32-byte random Bearer tokens and uploads `CHAOX_SYNC_TOKEN` (iOS sync only) + `CHAOX_MCP_TOKEN` (AI MCP only). On re-runs where those secrets already exist, `npm run setup` preserves them instead of breaking connected iOS apps and AI clients — pass `npm run setup -- --rotate-tokens` when you intentionally want to rotate tokens.
-7. Verifies live `GET <worker-url>/health` (`200 ok`), `GET /sync/sx/status` (`tokenMode: "split"`), `POST /mcp` (`tools/list` returns all 72 tools), and bidirectional `403` isolation (`CHAOX_MCP_TOKEN` rejected on `/sync/*` and `CHAOX_SYNC_TOKEN` rejected on `/mcp`), then prints copy-ready credentials for SX/BX/CSTEIX and your AI clients.
+The preview reads local configuration and validates options without authentication, network access, builds, file writes, or secret generation. The last command changes your Cloudflare account. If you have more than one account, select it with `CLOUDFLARE_ACCOUNT_ID`. If a fresh account has no workers.dev subdomain, register one under **Workers & Pages** before deploying.
 
-> Need to bring your own tokens, rotate existing ones, or keep legacy single-token mode?
-> - Provide explicit tokens: `CHAOX_SYNC_TOKEN="..." CHAOX_MCP_TOKEN="..." npm run setup`
-> - Rotate existing split tokens: `npm run setup -- --rotate-tokens`
-> - Legacy single-token fallback: `CHAOX_AUTH_TOKEN="..." npm run setup`
+1. Setup checks `cf auth whoami --json`, verifies a saved D1 UUID or finds an exact database name, and only creates a database when there is no match. The defaults are `chaox-agent-worker` and `chaox-agent`.
+2. It saves the target in Git-ignored `cloudflare.local.json`, builds with `cf build`, and compares the built Worker name and DB binding with the selected target.
+3. It applies [shared migrations](../server/migrations/) by UUID, checks for pending migrations, then runs `cf deploy --prebuilt --no-provision`. This prevents a second, automatically provisioned D1 database.
+4. It checks `/health`, lists existing Worker secret names, and preserves existing credentials on an ordinary rerun. With new split keys, setup also checks `/sync/sx/status`, MCP `tools/list`, and both cross-scope HTTP 403 responses.
+5. When generating credentials, setup stores the app and AI client blocks in `cloudflare.client.local` with owner-only permissions. Open that file privately, store the credentials securely, then remove the plaintext copy when it is no longer needed. The CLI never prints the keys. A rerun cannot recover existing secret values from Cloudflare.
 
----
+## Upgrade an existing Wrangler project
 
-### Option 3 — Manual Step-by-Step Commands
+Keep your existing `wrangler.local.toml` in this directory. Use the new CLI's own login or a scoped API token. Import and preview locally before deploying.
 
 ```bash
-cd cloudflare-worker
-npm install
-npx wrangler login
-npx wrangler d1 create chaox-agent
+npm ci
+npm run config:import -- --dry-run
+npm run config:import
+npm run release -- --dry-run
 ```
 
-Copy the printed `database_id` into a gitignored `wrangler.local.toml` (copied from `wrangler.toml`):
+The importer copies the existing Worker, DB name and UUID, account if specified, compatibility options, domains, routes, access switches, observability, and non-secret variables. It leaves the original TOML in place. Unsupported settings stop the import for review. If both files exist, `cloudflare.local.json` wins. Repeated imports never overwrite it. Once imported, edit the JSON for future changes. The adapter still reads the legacy file until import.
+
+To undo a local import before deployment, move the JSON file aside and keep the TOML. This does not roll back remote changes.
+
+### Release to an existing Worker
+
+Use the same shell and profile that authenticated with `cf`. Supply `--url https://agent.example.com` if the configuration does not identify a single HTTPS origin, including projects with only a workers.dev address.
 
 ```bash
-cp wrangler.toml wrangler.local.toml
-# Replace REPLACE_WITH_YOUR_D1_DATABASE_ID in wrangler.local.toml with your UUID
-npx wrangler d1 migrations apply chaox-agent --remote --config wrangler.local.toml
-npx wrangler deploy --config wrangler.local.toml
-openssl rand -hex 32 | npx wrangler secret put CHAOX_SYNC_TOKEN --config wrangler.local.toml
-openssl rand -hex 32 | npx wrangler secret put CHAOX_MCP_TOKEN --config wrangler.local.toml
+npm run --silent release -- --check --json
+npm run --silent release -- --json
 ```
 
----
+The first command checks the live account, Worker, D1 binding, migration history, credential names, and `/health`. It builds and previews the upload locally. It reports `action: "ready"` without changing any remote resources. The second command repeats these checks before uploading. Both require one version serving all traffic. If the schema differs, review the migrations separately. Release never creates a database, applies a migration, or generates or rotates credentials.
 
-## Optional: Bind a Custom Subdomain (Recommended in Mainland China)
+Before upload, the command saves the previous version and deployment identifiers in an owner-only file under `.cloudflare/releases/`. It tags the upload, then checks the active version, D1 binding, credential names and health again. Only a verified release reports `action: "deployed"` with a `receipt` and `rollbackRecord`. This verifies the presence of keys without retrieving their values. Check an existing client separately for end-to-end sync.
+
+If verification fails after upload, inspect the live deployment before retrying. The command never retries the upload or automatically reverts another operator's change. For a [Worker rollback](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/), check the previous version from `rollbackRecord` against the current bindings and schema, then select that version in Workers & Pages. A rollback changes Worker code and configuration. D1 data is independent.
+
+## Automation
+
+```bash
+npm run --silent setup -- --dry-run --json
+npm run --silent setup -- --json
+```
+
+Use the first command to preview and the second for an authorized deployment. Parse stdout as one JSON object and check the process exit status and `ok`. A successful live run reports `url`, `mode`, `action`, and the checks actually performed in `verified`. When generated, `clientFile` points to a private file. Tell the owner the path and keep its contents out of chat, logs, CI artifacts, and source control. The agent can report the MCP tool count only when `toolCount` is present.
+
+- Local use can also start interactive authorization with `npm run setup -- --login`. Use separate login for JSON output. The `authenticated` field matters even when `cf auth whoami` exits successfully.
+- In CI, supply `CLOUDFLARE_API_TOKEN` from a secret manager, `CLOUDFLARE_ACCOUNT_ID`, and optionally `CHAOX_D1_DATABASE_ID`. Conflicts with a saved target fail before deployment. Provide access to the intended Worker, secrets, D1, and any configured routes or domains.
+- To supply existing values on a new installation, inject both `CHAOX_SYNC_TOKEN` and `CHAOX_MCP_TOKEN` through a private environment. Explicit values **replace** remote values. Omit them for routine upgrades. Supplied keys are only saved locally if you specify `--output`. Never put keys on the command line.
+- For multiple domains or wildcard routes, pass `--url https://agent.example.com`. Use only a trusted HTTPS origin you control. Verification rejects redirects.
+- `--overwrite-config` rewrites the current normalized JSON target. It cannot override an account or UUID mismatch. `--output path` writes a private client file on a key change and refuses to overwrite an existing file. Use a secure location outside the repository or a Git-ignored `.local` filename.
+
+## Project commands
+
+| Command | Effect |
+|---|---|
+| `npm run typecheck` / `npm test` | Check both configurations and run the Worker, setup, release and import tests offline. |
+| `npm run dev` | Run `cf dev` with local resources. Use local-only credentials in `.dev.vars`. |
+| `npm run build` | Create the Cloudflare Build Output in `.cloudflare/`. |
+| `npm run db:migrate:local` | Apply the shared SQL files to the local D1 simulation for the configured UUID. |
+| `npm run db:migrate:remote` | Verify the account and D1 target, apply and check remote migrations. |
+| `npm run release` | Check, upload, and verify an existing deployment. Use `-- --check` for read-only live checks or `-- --dry-run` for an offline build. |
+| `npm run deploy` | Verify the target, build and deploy code. Run migrations first when updating the schema. `deploy:local-config` remains an alias. |
+| `npm run deploy -- --dry-run` | Build and validate the upload locally. No traffic or cloud resources change. |
+
+Setup, credential splitting, import, migration and deployment scripts all accept `--json`. Use `npm run --silent deploy -- --dry-run --json` for an automated build and upload check. The database commands report `arguments-checked` on a dry run because the CLI does not execute SQL in that mode.
+
+The [Cloudflare configuration](cloudflare.config.ts) defines the Worker and its bindings. This plain TypeScript Worker uses [Wrangler as the build tool selected by cf](https://developers.cloudflare.com/cf/projects/). The small [bundler configuration](wrangler.config.ts) disables redundant generated types. Operations all use `cf`.
+
+`npm run dev` and `npm run db:migrate:local` share local D1 state. If only `.wrangler/state/v3/d1` exists, both reuse it via `--persist-to .wrangler/state`. New projects and projects with both D1 directories use `.cloudflare/state`. No local files are copied, merged or deleted. When invoking `cf` directly, specify the same directory if you use legacy state.
+
+## Optional custom domain
 
 Default `*.workers.dev` hostnames can be throttled on mobile cellular networks in mainland China. If you own a domain whose DNS is managed on Cloudflare:
 
 1. Open **Cloudflare Dashboard -> Workers & Pages -> `chaox-agent-worker` -> Settings -> Domains & Routes**.
 2. Click **Add -> Custom Domain** and enter e.g. `agent.yourdomain.com`.
-3. Cloudflare issues a TLS certificate automatically in seconds. Use `https://agent.yourdomain.com` in SX, BX, CSTEIX, and your AI clients.
+3. Add the hostname to the `domains` array in `cloudflare.local.json` to keep the binding on future deployments. Once the certificate is ready, use `https://agent.yourdomain.com` in SX, BX, CSTEIX, and your AI clients.
 
 ---
 
@@ -113,7 +130,7 @@ Example config snippet (for MCP clients supporting remote HTTP JSON config):
 ### Built-in Tools, Skills & Preferences
 
 Once connected, any MCP-capable client automatically discovers:
-- **72 Tools** across **SX** (projects, expenses, refunds, incomes, reversals, tags, slogans, opt-in credential metadata/links), **BX** (daily summary, read-only Apple Health sleep & workout frames, workout exercises/sets, food, skin/medication, toilet), **CSTEIX** (read-only dwell/meditation/marks, opt-in places, immediate CRUD + Trash restore + **Stage Couplets (`0005`)** for private Wuxu articles), and cross-app `chaox_get_status` / `chaox_get_briefing` / `chaox_list_pending` / `chaox_cancel_pending` / `chaox_get_preferences` / `chaox_update_preferences`.
+- **MCP tools** across **SX** (projects, expenses, refunds, incomes, reversals, tags, slogans, opt-in credential metadata/links), **BX** (daily summary, read-only Apple Health sleep & workout frames, workout exercises/sets, food, skin/medication, toilet), **CSTEIX** (read-only dwell/meditation/marks, opt-in places, immediate CRUD + Trash restore + **Stage Couplets (`0005`)** for private Wuxu articles), and cross-app `chaox_get_status` / `chaox_get_briefing` / `chaox_list_pending` / `chaox_cancel_pending` / `chaox_get_preferences` / `chaox_update_preferences`.
 - **`instructions` + Resource `chaox://guide/skill`**: Explains field semantics (`YYYY-MM-DD-HH` local clock hour, FIFO patches, tag inheritance) and privacy boundaries.
 - **Resource `chaox://guide/wuxu-couplets`**: Selectivity rules, PivotText symmetry math, CSTEIX terminology (`我求` -> `IX`), and worked examples for Wuxu Stage Couplets (`0005`, `couplets_json`).
 - **Resource Template `chaox://wuxu/{slug}`**: Reads any private CSTEIX Wuxu article (including optional Stage Couplets) as Markdown by lowercase kebab-case slug.
@@ -125,52 +142,35 @@ Once connected, any MCP-capable client automatically discovers:
 
 ## Optional Security & Deployment Variables
 
-Set optional secrets via `npx wrangler secret put <NAME> --config wrangler.local.toml` (or add non-secret vars under `[vars]` in your gitignored `wrangler.local.toml`):
+Place non-secret variables in the `vars` object in `cloudflare.local.json`. Use `npx cf workers secrets update NAME --worker WORKER --type secret_text` to set a secret through the hidden prompt or standard input. Substitute the actual secret name and Worker name.
 
 | Variable | Scope | Description |
 |---|---|---|
 | `CHAOX_MCP_READONLY_TOKEN` | Worker secret | Optional read-only AI Bearer token (forces server-side `readonly` on `/mcp` and returns `403` on `/sync/*` and `PUT /preferences`). |
 | `CHAOX_ALLOWED_ORIGINS` | Worker var | Comma-separated browser `Origin` allowlist (defaults to `*`; returns `403` on mismatch while non-browser clients without `Origin` stay allowed). |
 | `CHAOX_ALLOW_MCP_PREFERENCES_WRITE` | Worker var | Defaults to `true`. Set to `false` to block `chaox_update_preferences` over MCP while still permitting `PUT /preferences` via `CHAOX_SYNC_TOKEN`. |
-| `CLOUDFLARE_ACCOUNT_ID` | Local CLI env | For multi-account Cloudflare users: pass `CLOUDFLARE_ACCOUNT_ID=<id> npm run setup` (or export before running Wrangler commands). |
+| `CLOUDFLARE_ACCOUNT_ID` | Local CLI env | For multi-account Cloudflare users: pass `CLOUDFLARE_ACCOUNT_ID=<id> npm run setup` (or export before running cf commands). |
 
 ---
 
-## Operations, Token Migration, Rotation & Troubleshooting
+## Split or rotate credentials
 
-- **Migrate an existing single-token Worker to two-key isolation (`CHAOX_SYNC_TOKEN` + `CHAOX_MCP_TOKEN`) with zero downtime**:
-  ```bash
-  cd cloudflare-worker
-  npm run split-tokens -- --url https://<your-worker-url>
-  ```
-  Update the keys in SX/BX/CSTEIX and your AI clients while `CHAOX_AUTH_TOKEN` remains active, then delete the legacy secret:
-  ```bash
-  npx wrangler secret delete CHAOX_AUTH_TOKEN --config wrangler.local.toml
-  ```
-- **Update Worker code after pulling updates**:
-  ```bash
-  cd cloudflare-worker
-  npm run db:migrate:remote
-  npm run deploy:local-config
-  ```
-  *(Re-running `npm run setup` is also safe and idempotent: it keeps your existing `wrangler.local.toml` and Worker secrets untouched unless you pass `--rotate-tokens`.)*
-- **Rotate your tokens**:
-  ```bash
-  npm run setup -- --rotate-tokens
-  ```
-  Or rotate manually:
-  ```bash
-  openssl rand -hex 32 | npx wrangler secret put CHAOX_SYNC_TOKEN --config wrangler.local.toml
-  openssl rand -hex 32 | npx wrangler secret put CHAOX_MCP_TOKEN --config wrangler.local.toml
-  ```
-- **Verify the thin adapter locally**:
-  ```bash
-  npm test
-  ```
-- **Leave Cloudflare at any time**: Export your D1 SQLite database and move it to [`../server/`](../server/) without changing app behavior or tokens. See [`../server/README.md`](../server/README.md).
-- **Common errors**:
-  - `HTTP 401 Unauthorized`: Token mismatch, secret updated seconds ago (wait 2-3s and retry), or forgot to run `wrangler secret put`.
-  - `HTTP 403 Forbidden`: Using `CHAOX_MCP_TOKEN` on `/sync/*` (use `CHAOX_SYNC_TOKEN` on iOS) or `CHAOX_SYNC_TOKEN` on `/mcp` (use `CHAOX_MCP_TOKEN` on AI clients).
-  - `"App 'sx' has not synced to this CHAOX Agent server yet"`: Tap **Connect & Sync** inside SX Settings on iPhone first.
-  - `You need to register a workers.dev subdomain`: Open **Cloudflare Dashboard -> Workers & Pages** once in your browser to claim your free `*.workers.dev` subdomain, then re-run `npm run setup`.
-  - Multiple Cloudflare accounts error: Export `CLOUDFLARE_ACCOUNT_ID=<your-account-id>` and re-run `npm run setup`.
+To upgrade a legacy Worker, keep its existing `CHAOX_AUTH_TOKEN` active while moving clients to separate keys. This command changes secrets only. It can infer a single custom domain from the configuration.
+
+```bash
+npm run split-tokens -- --url https://agent.example.com
+```
+
+If both keys already exist, the command leaves them alone. After **all** clients have switched, the owner can explicitly remove the legacy key with `npx cf workers secrets delete CHAOX_AUTH_TOKEN --worker WORKER`. Replace `WORKER` with the verified Worker name. Setup never deletes that key.
+
+- For an intentional rotation, use `npm run split-tokens -- --url https://agent.example.com --rotate-tokens --output rotation.local`. A rotation requires updating clients. The same flags work with `setup`, which also applies migrations and deploys code.
+- The sync key is for the iOS apps. The MCP key is for AI clients. Generating credentials writes a private recovery file **before** the first Worker secret update. If the second update fails, retry with both saved values supplied privately or deliberately rotate the pair. A partial pair blocks ordinary setup.
+- Legacy installations can use `--legacy-token` or supply only `CHAOX_AUTH_TOKEN` for a shared key. This key grants both kinds of access. Prefer split keys for new installations.
+
+## Troubleshooting
+
+- On HTTP 401, check that the client and Worker have the same credentials. A newly updated Worker can take a few seconds to propagate.
+- HTTP 403 on a cross-scope request is expected. Use the sync key on `/sync/*` and the MCP key on `/mcp`.
+- If an app has no synced data yet, tap **Connect & Sync** in that app on iPhone.
+- If D1 verification fails, compare the selected account, database name and UUID before retrying. Do not create a replacement database to work around a mismatch.
+- To leave Cloudflare, follow the [self-hosted migration instructions](../server/README.md).

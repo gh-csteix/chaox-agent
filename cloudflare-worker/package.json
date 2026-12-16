@@ -5,24 +5,28 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "build": "tsc",
-    "test": "npm run build && node --test dist/cloudflare-worker/src/test/*.test.js",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.config.json",
+    "build": "cf build",
+    "test": "tsc && node --test dist/cloudflare-worker/src/test/*.test.js scripts/test/*.test.mjs",
     "setup": "node scripts/setup.mjs",
     "split-tokens": "node scripts/split-tokens.mjs",
-    "dev": "wrangler dev --config wrangler.local.toml",
-    "deploy": "wrangler deploy --config wrangler.local.toml",
-    "deploy:local-config": "wrangler deploy --config wrangler.local.toml",
-    "db:migrate:local": "wrangler d1 migrations apply chaox-agent --local --config wrangler.local.toml",
-    "db:migrate:remote": "wrangler d1 migrations apply chaox-agent --remote --config wrangler.local.toml"
+    "config:import": "node scripts/project.mjs import",
+    "dev": "node scripts/project.mjs dev",
+    "deploy": "node scripts/project.mjs deploy",
+    "release": "node scripts/project.mjs release",
+    "deploy:local-config": "node scripts/project.mjs deploy",
+    "db:migrate:local": "node scripts/project.mjs local",
+    "db:migrate:remote": "node scripts/project.mjs remote"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261119.1",
     "@types/node": "^22.15.0",
+    "cf": "1.1.0",
+    "toml": "3.0.0",
     "typescript": "^5.7.0",
-    "wrangler": "^4.14.0"
+    "wrangler": "4.166.0"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": "^22.23.0 || ^24.22.0 || ^26.12.0"
   }
 }

@@ -18,7 +18,7 @@ Guidance for AI agents and contributors working in `chaox-agent`.
 2. **Cloudflare-Decoupled Core (`server/` First)**:
    - Keep all MCP tools, protocol routing, store operations, permission enforcement, guides, and SQLite migrations inside `server/`.
    - Keep Web-standard modules (`server/src/app.ts`, `mcp.ts`, `mcp-tools.ts`, `guide.ts`, `store*.ts`, `types.ts`, `index.ts`) **100% free of `node:*` imports** so edge/serverless adapters (`cloudflare-worker/`, Deno, Bun) can bundle them cleanly without Node polyfills.
-   - Keep `cloudflare-worker/` strictly as a thin recommended adapter (`src/index.ts`, setup scripts, Wrangler config/docs) — never duplicate store or tool logic there.
+   - Keep `cloudflare-worker/` as a thin adapter for `src/index.ts`, setup scripts, Cloudflare configuration and docs. Use the project-local `cf` CLI for operations. Wrangler only bundles the Worker. Never duplicate store or tool logic here.
    - `CHAOXAgentKit` and `GET /health` `mode` must stay vendor-neutral; never require `cloudflare-d1`.
 3. **Privacy Boundaries**:
    - **SX**: Never touch credential vault secrets (passwords, TOTP secrets, recovery codes, or credential private notes). Non-secret metadata and project links are opt-in under `credentials`.
@@ -27,4 +27,4 @@ Guidance for AI agents and contributors working in `chaox-agent`.
 4. **Language Constraints**:
    - All documentation, code comments, identifiers, and git commit messages must be in **English**.
    - Any user-facing strings inside Swift apps stay localized (`zh-Hans` + `en`) in the respective app's String Catalogs.
-5. **Schema & Protocol Stability**: Keep `chaox-agent/v1` endpoints, permission policies, and SQLite/D1 migrations synchronized between `server/`, `CHAOXAgentKit/`, `../sx`, `../bx`, and `../csteix.com`. Never commit `wrangler.local.toml`, `.env`, `.sqlite` data files, or Bearer tokens.
+5. **Schema & Protocol Stability**: Keep `chaox-agent/v1` endpoints, permission policies, and SQLite/D1 migrations synchronized between `server/`, `CHAOXAgentKit/`, `../sx`, `../bx`, and `../csteix.com`. Never commit `cloudflare.local.json`, `cloudflare.client.local`, `wrangler.local.toml`, `.env`, `.sqlite` data files, or Bearer tokens.

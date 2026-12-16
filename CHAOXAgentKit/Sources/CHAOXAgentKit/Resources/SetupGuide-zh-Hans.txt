@@ -9,8 +9,9 @@
 - **`CHAOX_MCP_TOKEN`**：仅填写在 AI 客户端中，用于调用 MCP 工具（服务端禁止该令牌访问 `/sync/*` 控制面）。
 
 ### 方案 A — Cloudflare Workers + D1（推荐：免费、无需信用卡、免运维）
-- 进入仓库 `cloudflare-worker/` 执行 `npm install && npx wrangler login`（打开浏览器让我完成一次 Cloudflare 登录授权）。
-- 执行 `npm run setup` 自动创建 D1 数据库、应用 `../server/migrations` 表结构、生成并配置 `CHAOX_SYNC_TOKEN` 与 `CHAOX_MCP_TOKEN`、部署并校验 `/health`、`/sync/sx/status` 与 `/mcp`。
+- 进入 `cloudflare-worker/`，使用受支持的 Node.js 版本（例如 24.x 系列的 24.22 或更高版本）执行 `npm ci`。检查 `npx cf auth whoami --json` 返回的 authenticated 字段，未登录时执行 `npx cf auth login`，等我在浏览器中授权。
+- 更新已有 Worker 时，如需迁移 Wrangler 配置，先执行 `npm run config:import`。用 `npm run --silent release -- --check --json` 检查线上环境。若无法确定访问地址，用 `--url` 指定现用的 HTTPS 地址。获得授权后用同一地址执行 `npm run --silent release -- --json`。遇到配置不一致就停下，不改数据库和密钥。
+- 首次安装时，用 `npm run --silent setup -- --dry-run --json` 预览。确认账号和 Worker 后执行 `npm run --silent setup -- --json`，复用或新建 D1、应用 `../server/migrations`、部署并检查 `/health`。新密钥会通过 `/sync/sx/status` 和 `/mcp` 校验。未经我要求不要轮换密钥。
 - 提示：如果我在中国大陆使用手机蜂窝网络，默认 `*.workers.dev` 域名可能受限，如我有域名可顺便指导我在 Cloudflare 后台绑定自定义子域名。
 
 ### 方案 B — 自建 Docker / Node 22.13+ SQLite（不依赖 Cloudflare）
@@ -27,9 +28,9 @@
    - 在 `server/` 执行 `npm install && npm run build`，设置 `CHAOX_SYNC_TOKEN` 与 `CHAOX_MCP_TOKEN` 后 `npm start`，前置 Caddy / Nginx / Tailscale HTTPS 反向代理。
 
 ### 验收与最终输出
-- 验证 `GET https://<我的域名>/health` 返回 `200 ok`，且分别使用 `CHAOX_SYNC_TOKEN`（`/sync/sx/status` -> `200`）与 `CHAOX_MCP_TOKEN`（`/mcp` `tools/list`、`chaox_get_status`、`chaox_get_briefing` -> `200`，`/sync/*` -> `403`）校验权限隔离生效。
+- 验证 `GET https://<我的域名>/health` 返回 `200 ok`。配置新密钥时，确认同步密钥能访问 `/sync/sx/status`、MCP 密钥能在 `/mcp` 列出工具，两把密钥互换后均返回 `403`。连上后我可以试用 `chaox_get_status` 和 `chaox_get_briefing`。
 - 在手机上连好第一个 App 后，可在「连接与密钥 -> 复制 App 客户端配置」中一键复制，再到另外两个 App（BX / CSTEIX / SX）点「粘贴配置」即可秒连同一服务端。
-- 完成后，请直接把下面两段配置发给我，方便我在 App 和 AI 客户端里一键复制使用：
+- 只报告实际执行过的检查。如果结果中有 `clientFile`，请告诉我本地私密文件的位置，由我自行复制其中的两段配置。聊天和日志里不要出现真实密钥，示例使用占位符。
 
 1. **{APP_NAME} 客户端配置（在 App 设置页点「粘贴配置」可同时填入同步与 AI 密钥）**：
 ```

@@ -28,16 +28,21 @@ Talk directly to any AI assistant (Claude, ChatGPT, Cursor, OpenClaw, Codex, App
 
 ### Option A — Recommended: Free Card-Free Serverless (`cloudflare-worker/`)
 
-Best if you do not already maintain a VPS or domain/TLS proxy and want zero server upkeep:
+Use the project-local Cloudflare CLI with a supported Node.js release (22.23+, 24.22+, or 26.12+ within the respective major).
 
 ```bash
 cd cloudflare-worker
-npm install
-npx wrangler login
+npm ci
+npx cf auth login
+npm run setup -- --dry-run
 npm run setup
 ```
 
-`cloudflare-worker/` is a thin adapter around [`server/`](server/) with identical schemas, endpoints, and MCP tools. See [cloudflare-worker/README.md](cloudflare-worker/README.md).
+A new installation writes the app and MCP credentials to the private file `cloudflare.client.local`. Keep it out of logs, chat, and Git. A normal rerun preserves existing credentials.
+
+For an existing Worker, import `wrangler.local.toml` with `npm run config:import` if needed. Run `npm run --silent release -- --check --json` to check the live target and `npm run --silent release -- --json` to publish and verify the upgrade. This path leaves database migrations and credentials untouched. See the [existing Worker release guide](cloudflare-worker/README.md#release-to-an-existing-worker) for the URL option and rollback records.
+
+For automation, `npm run --silent setup -- --json` returns a structured result without token values. See the [Cloudflare setup guide](cloudflare-worker/README.md) for the offline preview, upgrade path, and permissions. The adapter uses the same schemas, endpoints, and MCP tools as [`server/`](server/).
 
 ### Option B — Self-Hosted Without Cloudflare (`server/`)
 

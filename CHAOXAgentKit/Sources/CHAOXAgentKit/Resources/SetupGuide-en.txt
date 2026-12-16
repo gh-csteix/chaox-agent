@@ -9,8 +9,9 @@ First, ask me whether I want Option A (Cloudflare — recommended if I want free
 - **`CHAOX_MCP_TOKEN`**: Used only inside AI MCP clients (blocked with `403` on all `/sync/*` control-plane routes).
 
 ### Option A — Cloudflare Workers + D1 (Recommended: Free, No Credit Card)
-- Run `cd cloudflare-worker && npm install && npx wrangler login` (pause so I can approve Cloudflare login in the browser).
-- Run `npm run setup` to create the D1 database, apply `../server/migrations`, generate & set `CHAOX_SYNC_TOKEN` and `CHAOX_MCP_TOKEN`, deploy, and verify `/health`, `/sync/sx/status`, and `/mcp`.
+- In `cloudflare-worker/`, use a supported Node.js version (for example, 24.22+ on the 24.x line) and run `npm ci`. Check the authenticated flag from `npx cf auth whoami --json`. If needed, run `npx cf auth login` and wait for me to approve in the browser.
+- For an existing Worker, import the old Wrangler target with `npm run config:import` if needed. Check it with `npm run --silent release -- --check --json`. If the origin is ambiguous, add `--url` with my current HTTPS origin. Once authorized, run `npm run --silent release -- --json` with the same origin. Stop on any mismatch and keep my database and keys unchanged.
+- For a new installation, preview with `npm run --silent setup -- --dry-run --json`. Confirm the account and Worker, then run `npm run --silent setup -- --json` to reuse or create D1, apply `../server/migrations`, deploy, and check `/health`. Setup verifies new keys on `/sync/sx/status` and `/mcp`. Never rotate keys without my request.
 - Note: On Mainland China mobile networks, `*.workers.dev` can be throttled, so mention how to bind a custom subdomain in Cloudflare Dashboard if I own a domain.
 
 ### Option B — Self-Hosted Docker / Node 22.13+ + SQLite (No Cloudflare Required)
@@ -27,9 +28,9 @@ First, ask me whether I want Option A (Cloudflare — recommended if I want free
    - Run `cd server && npm install && npm run build`, export `CHAOX_SYNC_TOKEN` and `CHAOX_MCP_TOKEN`, and run `npm start` behind Nginx/Caddy/Tailscale HTTPS.
 
 ### Verification & Final Output
-- Verify `GET https://<my-server>/health` returns HTTP `200` (`status: "ok"`), `CHAOX_SYNC_TOKEN` succeeds on `/sync/sx/status`, and `CHAOX_MCP_TOKEN` succeeds on `POST /mcp` (`tools/list`, `chaox_get_status`, `chaox_get_briefing`) while receiving `403` on `/sync/*`.
+- Verify `GET https://<my-server>/health` returns HTTP `200` (`status: "ok"`). When new keys are configured, check that the sync key can access `/sync/sx/status`, the MCP key can list tools on `POST /mcp`, and swapping keys returns `403` in both directions. After connecting, I can try `chaox_get_status` and `chaox_get_briefing`.
 - Once connected in the first app on my iPhone, I can connect the other two CHAOX apps (BX / CSTEIX / SX) in seconds via **Connection & Keys -> Copy App Client Config** and tapping **Paste Config** in each sibling app.
-- Finish by giving me two copy-ready blocks:
+- Report only the checks that ran. If the result includes `clientFile`, give me its location so I can copy the two blocks below privately. Keep actual keys out of chat and logs. Use placeholders for examples.
 
 1. **App Client Config (tapping `Paste Config` in {APP_NAME} fills URL + both keys in one step)**:
 ```
