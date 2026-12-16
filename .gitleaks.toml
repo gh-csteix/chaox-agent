@@ -1,0 +1,62 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "device-identifier"
+description = "Physical Apple device identifier"
+regex = '''(?i)\b[0-9a-f]{8}-[0-9a-f]{16}\b'''
+
+[[rules]]
+id = "apple-api-key-id"
+description = "App Store Connect key file or literal key ID"
+regex = '''(?:AuthKey_|ASC_KEY_ID[\s:="'-]+)[A-Z0-9]{10}\b'''
+
+[[rules]]
+id = "apple-review-link"
+description = "Private review link or release identifier"
+regex = '''(?i)(?:appstoreconnect\.apple\.com/apps/[0-9]+/[^\s)]*reviewsubmissions|(?:submission|build|issuer)[ _-]?id["':=\s]+[a-f0-9]{8}-[a-f0-9-]{27})'''
+
+[[rules]]
+id = "local-home-path"
+description = "Personal macOS home directory"
+regex = '''/Users/[^/\s"'$<>]+/'''
+
+[[rules]]
+id = "agent-demo-endpoint"
+description = "Use a reserved example origin in Agent status fixtures"
+regex = '''remoteEndpointURL:\s*"https?://[^"]+"'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = ['''^remoteEndpointURL:\s*"https://([a-z0-9-]+\.)*example\.(com|org|net)(/[^"]*)?"$''']
+
+[[rules]]
+id = "agent-token-assignment"
+description = "Local Agent credentials"
+regex = '''(?i)\bCHAOX_(?:SYNC|MCP|MCP_READONLY|AUTH)_TOKEN[ \t]*=[ \t]*["']?[a-z0-9_+/=-]{16,}'''
+
+[[rules]]
+id = "private-contact"
+description = "Personal contact in source or release documentation"
+regex = '''(?i)\b[a-z0-9._%+-]{1,64}@(gmail|icloud|outlook|qq)\.com\b'''
+keywords = ["@gmail.com", "@icloud.com", "@outlook.com", "@qq.com"]
+
+[[rules]]
+id = "cloud-account-identifier"
+description = "Local account or database identifier"
+regex = '''(?i)\b(?:account|database|issuer)_?id["']?[ \t]*[:=][ \t]*["']?(?:[a-f0-9]{32}|[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})\b'''
+
+# Exact synthetic values used in endpoint parser round-trip tests.
+[[allowlists]]
+condition = "AND"
+paths = ['''(^|/)CHAOXAgentKit/Tests/CHAOXAgentKitTests/(?:Remote|Agent)ExchangeStoreTests\.swift$''']
+regexes = [
+  '''^(?:tok_0123456789abcdef|tok_bearer_1234|mcp_fence_654321|mcp_md_98765432|mcp_(?:zh|eq)_87654321)$''',
+  '''^(?:tok-12345678|(?:0123456789abcdef){4}|(?:abcdef0123456789){2})$''',
+]
+
+# Fixed D1 identifier in the offline release test.
+[[allowlists]]
+condition = "AND"
+paths = ['''(^|/)cloudflare-worker/scripts/test/release\.test\.mjs$''']
+regexTarget = "match"
+regexes = ['''^databaseId = "12345678-abcd-4234-a678-123456789abc$''']
